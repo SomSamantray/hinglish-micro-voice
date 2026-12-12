@@ -39,9 +39,22 @@ python3 -m hmv.eval.benchmark --ci --check-licenses
 
 To compile WebAssembly SIMD (`hmv_runtime.wasm`), run `./runtime/build_wasm.sh` with Emscripten (`em++`) installed.
 
+## Interactive Studio UI (SWAR Console)
+
+Launch the interactive acoustic studio to test live Hinglish micro-span streaming, mid-syllable barge-in rollback, Indian backchannel pads, 3–5s Voice-DNA cloning, provenance watermark inspection, and Stage 3 Live V2V morphing:
+
+```bash
+python3 -m hmv.studio --port 7860
+# Open http://127.0.0.1:7860
+```
+
+Drop Colab-trained `.pt` / `.hmv` exports into `artifacts/trained/` and click **Reload Weights** in the top console bar to switch live between trained neural weights and the native C++17 SIMD core.
+
 ## Training on Google Colab (T4 / L4 GPUs)
 
-All 300–400 hour training runs exclusively on single-GPU Google Colab `T4` (`16 GB` FP16) or `L4` (`24 GB` BF16) sessions via [`notebooks/colab_t4_l4_pipeline.ipynb`](notebooks/colab_t4_l4_pipeline.ipynb):
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SomSamantray/hinglish-micro-voice/blob/main/notebooks/colab_t4_l4_pipeline.ipynb)
+
+All training runs exclusively on single-GPU Google Colab `T4` (`16 GB` FP16) or `L4` (`24 GB` BF16) sessions via [`notebooks/colab_t4_l4_pipeline.ipynb`](notebooks/colab_t4_l4_pipeline.ipynb):
 
 1. Mount persistent storage (Google Drive / GCS / S3) for sharded acoustic feature caches and automatic checkpoint resumption across Colab session disconnects.
 2. Validate commercial-permissive corpus licenses (`AI4Bharat Rasa` `CC-BY-4.0`, top-SNR `IndicVoices-R` `CC-BY-4.0`, optional cleared `SPICOR`/`SYSPIN`, plus ASR/speaker-filtered phonetic-prompted `IndicF5`/`IndicParler-TTS` switches and studio-sliced mid-syllable barge-in yields).

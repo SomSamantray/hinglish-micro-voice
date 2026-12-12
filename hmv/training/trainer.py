@@ -130,16 +130,33 @@ class ResumableColabTrainer:
                 formant_vec = vdna[:, 128:192]
                 _, pred_mag = self.core.vocoder(pred_latents, pred_f0, pred_en, formant_vec)
 
-                target_f0 = torch.full_like(pred_f0, 165.0)
-                target_en = torch.full_like(pred_en, 0.30)
+                target_f0 = (
+                    torch.from_numpy(shard["target_f0"]).float().to(self.device)
+                    if "target_f0" in shard
+                    else torch.full_like(pred_f0, 165.0)
+                )
+                target_en = (
+                    torch.from_numpy(shard["target_energy"]).float().to(self.device)
+                    if "target_energy" in shard
+                    else torch.full_like(pred_en, 0.30)
+                )
                 target_dur = torch.full_like(pred_dur.float(), max(2.0, t_frames / max(1, phonemes.shape[1])))
+
+                if "target_mag" in shard:
+                    target_mag = torch.from_numpy(shard["target_mag"]).float().to(self.device)
+                    voc_loss = (
+                        F.l1_loss(torch.log(pred_mag + 1e-4), torch.log(target_mag + 1e-4))
+                        + 0.1 * F.l1_loss(pred_mag, target_mag)
+                    )
+                else:
+                    voc_loss = 0.05 * pred_mag.mean()
 
                 loss = (
                     F.mse_loss(pred_vel, target_vel)
-                    + 0.01 * F.mse_loss(pred_f0 / 200.0, target_f0 / 200.0)
-                    + 0.05 * F.mse_loss(pred_en, target_en)
+                    + 0.05 * F.mse_loss(pred_f0 / 200.0, target_f0 / 200.0)
+                    + 0.10 * F.mse_loss(pred_en, target_en)
                     + 0.01 * F.mse_loss(pred_dur.float(), target_dur)
-                    + 0.05 * pred_mag.mean()
+                    + 0.50 * voc_loss
                 ) / float(max(1, self.config.grad_accum_steps))
 
             loss.backward()
@@ -223,16 +240,18 @@ class ResumableColabTrainer:
         return {"stage": 3.0, "step": float(start_step + steps), "loss": last_loss}
 
     def export_all_modules(self) -> Dict[str, Tuple[Path, int]]:
-        """Quantize and export all three modular HMV1 artifacts plus built-in .vdna cartridges."""
+        """Quantize and export all three modular HMV1 artifacts, PyTorch weights, and personas."""
         exported: Dict[str, Tuple[Path, int]] = {}
         for key, mod, kind in (
             ("stage1_core", self.core, ModuleKind.CORE_TTS),
             ("stage2_cloner", self.cloner, ModuleKind.VOICE_CLONER),
             ("stage3_v2v", self.v2v, ModuleKind.LIVE_V2V),
         ):
-            blob, _ = pack_module_to_hmv(mod.eval(), kind)
+            mod.eval()
+            blob, _ = pack_module_to_hmv(mod, kind)
             out_path = self.export_dir / f"{key}.hmv"
             out_path.write_bytes(blob)
+            torch.save(mod.state_dict(), self.export_dir / f"{key}.pt")
             exported[key] = (out_path, len(blob))
 
         personas_dir = self.export_dir / "personas"

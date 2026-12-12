@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SWAR — Hinglish Micro-Voice Acoustic Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="chassis">
+    <!-- TOP INSTRUMENT BEZEL -->
+    <header class="console-header">
+      <div class="brand-block">
+        <div class="emblem" aria-hidden="true">
+          <span class="emblem-ring"></span>
+          <span class="emblem-core"></span>
+        </div>
+        <div>
+          <h1 class="brand-title">SWAR</h1>
+          <p class="brand-subtitle">Hinglish Micro-Voice Console · 3-Stage Modular Speech Instrument</p>
+        </div>
+      </div>
+
+      <div class="header-telemetry">
+        <div class="status-lamp" id="weightsLamp">
+          <span class="lamp-dot"></span>
+          <span class="lamp-text" id="weightsLabel">Checking weights…</span>
+        </div>
+        <div class="meter-pill" title="Compiled zero-dependency C++17 native runtime size">
+          <span class="meter-key">NATIVE BIN</span>
+          <span class="meter-val" id="runtimeSizeVal">—</span>
+        </div>
+        <div class="meter-pill" title="First-span acoustic synthesis latency">
+          <span class="meter-key">TTFA</span>
+          <span class="meter-val" id="ttfaVal">— ms</span>
+        </div>
+        <div class="meter-pill" title="Real-Time Factor">
+          <span class="meter-key">RTF</span>
+          <span class="meter-val" id="rtfVal">—</span>
+        </div>
+        <button class="btn-ghost" id="reloadWeightsBtn" type="button" title="Reload trained Colab checkpoints from artifacts/trained/">
+          Reload Weights
+        </button>
+      </div>
+    </header>
+
+    <!-- SIGNATURE STAGE: LIVE HARMONIC OSCILLOSCOPE & MID-SYLLABLE BARGE-IN -->
+    <section class="scope-stage" aria-label="Live Harmonic Oscilloscope and Barge-In Monitor">
+      <div class="scope-topbar">
+        <div class="scope-title-group">
+          <span class="led-indicator" id="playLed"></span>
+          <span class="deck-label">HARMONIC OSCILLOSCOPE &amp; BARGE-IN STAGE</span>
+          <span class="scope-hint" id="scopeStatus">Idle · Ready to stream Hinglish micro-spans</span>
+        </div>
+        <div class="scope-controls-inline">
+          <span class="mono-tag" id="cursorReadout">SAMPLE 0 / 0</span>
+          <span class="mono-tag" id="formatReadout">24 kHz PCM</span>
+          <span class="mono-tag watermark-badge" id="watermarkBadge">WATERMARK: STANDBY</span>
+        </div>
+      </div>
+
+      <div class="scope-glass">
+        <canvas id="oscilloscope" width="1200" height="220" aria-label="Interactive speech waveform oscilloscope"></canvas>
+        <div class="scope-overlay-grid" aria-hidden="true"></div>
+      </div>
+
+      <!-- LIVE IPA PHONEME & STREAMING SPAN RIBBON -->
+      <div class="ribbon-row">
+        <div class="ribbon-block">
+          <span class="micro-caption">COMMITTED MICRO-SPANS &amp; UNIFIED IPA</span>
+          <div class="span-ribbon" id="spanRibbon">
+            <span class="ribbon-placeholder">Press Speak Stream to watch 1–2 word Hinglish micro-spans commit with live IPA phonemes.</span>
+          </div>
+        </div>
+        <div class="rollback-block" id="rollbackPanel">
+          <span class="micro-caption">MID-SYLLABLE BARGE-IN ROLLBACK</span>
+          <div class="rollback-readout" id="rollbackReadout">
+            Hit <strong>Interrupt</strong> (or press <kbd>Space</kbd>) while speaking to trigger a pitch-matched 90 ms breath yield and inspect exact heard vs. unspoken text.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN 2-COLUMN TACTILE DECK BAY -->
+    <main class="deck-grid">
+      <!-- DECK A: STAGE 1 LIVE-REFLEX HINGLISH TTS -->
+      <section class="deck-plate" aria-labelledby="deck-tts-title">
+        <div class="deck-header">
+          <div>
+            <span class="stage-chip">STAGE 1 · CORE LIVE-REFLEX</span>
+            <h2 id="deck-tts-title">Hinglish Stream Composer</h2>
+          </div>
+          <div class="segmented" role="group" aria-label="Inference engine">
+            <button class="seg-btn active" data-engine="auto" type="button">Auto</button>
+            <button class="seg-btn" data-engine="neural" type="button">Neural</button>
+            <button class="seg-btn" data-engine="native" type="button">C++17</button>
+          </div>
+        </div>
+
+        <div class="preset-bar" role="group" aria-label="Hinglish presets">
+          <button class="preset-pill" data-text="Namaste ji, Rs. 450 ka UPI payment abhi confirm ho gaya hai, aapka order 15 minutes mein aa jayega." type="button">UPI Confirm</button>
+          <button class="preset-pill" data-text="Haan bhai, kal 3:30 PM par Bengaluru office mein Q3 demo hai, thoda jaldi aa jana please." type="button">Bengaluru Tech</button>
+          <button class="preset-pill" data-text="Ek second rukiye ma'am, main aapka policy number verify kar raha hoon — total balance 1.5 lakh rupees dikh raha hai." type="button">Voice Support</button>
+          <button class="preset-pill" data-text="नमस्ते, आज weather kaafi pleasant hai, chai peene chalein kya?" type="button">Devanagari Mix</button>
+        </div>
+
+        <label class="sr-only" for="ttsInput">Hinglish or Indian English text</label>
+        <textarea id="ttsInput" class="composer-input" rows="3" spellcheck="false">Namaste ji, Rs. 450 ka UPI payment abhi confirm ho gaya hai, aapka order 15 minutes mein aa jayega.</textarea>
+
+        <div class="transport-row">
+          <div class="format-select">
+            <label for="outputFormat" class="micro-caption">OUTPUT WIRE</label>
+            <select id="outputFormat" class="brass-select">
+              <option value="pcm24k">24 kHz Studio PCM</option>
+              <option value="pcm16k">16 kHz Wideband PCM</option>
+              <option value="mulaw8k">8 kHz μ-law Telephony</option>
+            </select>
+          </div>
+
+          <div class="transport-actions">
+            <button id="speakBtn" class="btn-brass" type="button">Speak Stream</button>
+            <button id="interruptBtn" class="btn-copper" type="button" disabled>Interrupt (Space)</button>
+          </div>
+        </div>
+
+        <!-- INDIAN CONVERSATIONAL BACKCHANNEL PADS -->
+        <div class="sub-module">
+          <div class="sub-module-head">
+            <span class="micro-caption">INSTANT INDIAN BACKCHANNEL PADS</span>
+            <span class="mono-mini" id="backchannelLatency">Zero-LLM reflexive cue</span>
+          </div>
+          <div class="pad-grid" id="backchannelPads"></div>
+        </div>
+      </section>
+
+      <!-- DECK B: STAGE 2 VOICE-DNA CARTRIDGE RACK -->
+      <section class="deck-plate" aria-labelledby="deck-vdna-title">
+        <div class="deck-header">
+          <div>
+            <span class="stage-chip">STAGE 2 · SNAP-ON VOICE-DNA</span>
+            <h2 id="deck-vdna-title">Voice-DNA Cartridge Bay</h2>
+          </div>
+          <div class="radar-mini-wrap" title="16-band vocal-tract timbre signature of selected cartridge">
+            <canvas id="timbreRadar" width="76" height="76"></canvas>
+          </div>
+        </div>
+
+        <div class="cartridge-grid" id="cartridgeGrid" role="radiogroup" aria-label="Voice-DNA Cartridges"></div>
+
+        <div class="cartridge-inspector" id="cartridgeInspector">
+          <span class="mono-mini" id="inspBytes">BYTES: —</span>
+          <span class="mono-mini" id="inspCrc">FNV-1A: —</span>
+          <span class="mono-mini" id="inspMode">MODE: BUILT-IN</span>
+        </div>
+
+        <!-- ONE-SHOT 3-5s VOICE-DNA ENROLLMENT -->
+        <div class="sub-module enroll-module">
+          <div class="sub-module-head">
+            <span class="micro-caption">ONE-SHOT 3–5s VOICE-DNA CLONER (ACCENT-STRIPPED)</span>
+            <span class="mono-mini" id="enrollStatus">SNR &amp; consent gated</span>
+          </div>
+
+          <div class="enroll-row">
+            <input id="cloneName" type="text" class="text-field" placeholder="Cartridge name (e.g. priya_studio)" value="priya_custom" />
+            <label class="consent-check">
+              <input id="consentCheck" type="checkbox" checked />
+              <span>Speaker consent verified</span>
+            </label>
+          </div>
+
+          <div class="enroll-actions">
+            <button id="recordEnrollBtn" class="btn-outline" type="button">Record 3.5s Mic</button>
+            <label class="btn-outline file-label">
+              Upload WAV
+              <input id="uploadEnrollInput" type="file" accept="audio/wav,audio/*" hidden />
+            </label>
+            <button id="demoEnrollBtn" class="btn-brass-soft" type="button">Compile Demo Voice</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- DECK C: STAGE 3 CAUSAL LIVE V2V MORPH CONSOLE -->
+    <section class="deck-plate v2v-deck" aria-labelledby="deck-v2v-title">
+      <div class="deck-header">
+        <div>
+          <span class="stage-chip">STAGE 3 · CAUSAL LIVE V2V HEAD</span>
+          <h2 id="deck-v2v-title">Real-Time Speech Morph &amp; Noise Suppression</h2>
+        </div>
+        <div class="v2v-metrics">
+          <span class="mono-tag" id="v2vTargetLabel">TARGET: ananya_care</span>
+          <span class="mono-tag" id="v2vLatencyVal">FRAME: — ms</span>
+        </div>
+      </div>
+
+      <div class="v2v-body">
+        <div class="v2v-controls">
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="denoiseSlider" class="micro-caption">AMBIENT NOISE SUPPRESSION</label>
+              <span class="mono-mini" id="denoiseVal">65%</span>
+            </div>
+            <input id="denoiseSlider" type="range" min="0" max="100" value="65" class="brass-range" />
+          </div>
+
+          <div class="v2v-buttons">
+            <button id="v2vRecordBtn" class="btn-outline" type="button">Record Mic (2.5s)</button>
+            <button id="v2vDemoBtn" class="btn-brass" type="button">Morph Noisy Demo Caller</button>
+            <button id="v2vPlayOrigBtn" class="btn-ghost" type="button" disabled>Listen Original</button>
+            <button id="v2vPlayMorphedBtn" class="btn-teal" type="button" disabled>Listen Morphed</button>
+          </div>
+        </div>
+
+        <div class="v2v-compare-glass">
+          <canvas id="v2vCanvas" width="700" height="96" aria-label="Original versus morphed speech waveform"></canvas>
+          <div class="v2v-legend">
+            <span class="legend-item"><i class="swatch-orig"></i>Input (Noisy Caller)</span>
+            <span class="legend-item"><i class="swatch-morph"></i>Stage 3 Morphed Output</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="console-footer">
+      <span>Zero-GPL Commercial Engine · Stage 1 + Stage 2 + Stage 3 Shared Core</span>
+      <span id="footerTrainingInfo">Awaiting Colab checkpoint or running live C++17 SIMD core</span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
