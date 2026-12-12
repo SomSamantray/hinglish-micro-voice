@@ -69,6 +69,11 @@ def test_enrollment_rejects_unconsented_and_noisy_clips() -> None:
         enroll_voice_dna(silent, sample_rate=24_000, consent=True)
     assert exc3.value.code == "INSUFFICIENT_CLEAN_SPEECH"
 
+    # Zero sample rate must raise structured EnrollmentError instead of ZeroDivisionError
+    with pytest.raises(EnrollmentError) as exc4:
+        enroll_voice_dna(clip, sample_rate=0, consent=True)
+    assert exc4.value.code == "INVALID_INPUT"
+
 
 def test_watermark_inaudible_and_survives_24k_and_8k_mulaw() -> None:
     clean = _make_clean_speech_like(2.0, sr=24_000)

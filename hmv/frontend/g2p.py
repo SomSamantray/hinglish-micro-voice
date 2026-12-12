@@ -290,7 +290,7 @@ class MixlingualG2P:
                     score += 1
                 elif w in self.english_lexicon:
                     score -= 1
-        return score >= 0
+        return score > 0
 
     def _phonemize_single(
         self, word: str, hindi_ctx: bool

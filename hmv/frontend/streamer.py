@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from hmv.frontend.g2p import MixlingualG2P, PhonemeSpan
 
@@ -12,7 +12,7 @@ _OPEN_SPAN_TAIL_RE = re.compile(
     r"(?:₹|Rs\.?|INR|\+91|\d[\d,./-]*|[A-Za-z\u0900-\u097F]+-)$",
     re.IGNORECASE,
 )
-_SENTENCE_END_RE = re.compile(r"[.!?।]\s*$")
+_SENTENCE_END_RE = re.compile(r"(?<!\bRs)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSt)[.!?।]\s*$", re.IGNORECASE)
 _HOMOGRAPH_WORDS = frozenset({"main", "to", "is", "us", "hum"})
 
 
@@ -65,37 +65,38 @@ class StreamingMicroSpanBuffer:
         if not boundaries:
             return []
 
-        # Hold back open currency/numeric/hyphenated prefixes even before whitespace settles,
-        # and require lookahead_words trailing words so opening Hinglish homographs disambiguate.
+        # Hold back lookahead_words trailing words so opening/boundary Hinglish homographs disambiguate.
+        if len(boundaries) <= self.lookahead_words:
+            return []
+
         words = [m.group(0) for m in re.finditer(r"\S+", self._buffer[: boundaries[-1]])]
         if not words:
             return []
 
-        # If the earliest uncommitted word is an ambiguous Hinglish homograph, ensure at least
-        # lookahead_words right-context word is present before committing it.
-        min_words_needed = self.lookahead_words + (1 if words[0].lower().strip(",;:") in _HOMOGRAPH_WORDS else 0)
-        if len(words) < min_words_needed:
-            return []
-
-        # Commit up to the last safe boundary that does not end on an open numeric/currency/hyphen prefix.
-        commit_idx = len(boundaries) - self.lookahead_words
-        if commit_idx < 0:
-            return []
+        commit_idx = len(boundaries) - self.lookahead_words - 1
         candidate_end = boundaries[commit_idx]
         candidate_text = self._buffer[:candidate_end].rstrip()
         if _OPEN_SPAN_TAIL_RE.search(candidate_text):
             return []
 
+        # If the earliest uncommitted word is an ambiguous homograph, confirm right-context word exists.
+        if words[0].lower().strip(",;:") in _HOMOGRAPH_WORDS and len(words) < self.lookahead_words + 1:
+            return []
+
         return [self._emit_slice(candidate_end)]
 
     def _emit_slice(self, end_idx: int) -> CommittedMicroSpan:
-        raw_piece = self._buffer[:end_idx]
+        full_context = self._buffer
+        raw_piece = full_context[:end_idx]
         start_offset = self._committed_offset
         end_offset = start_offset + len(raw_piece)
-        self._buffer = self._buffer[end_idx:]
+        self._buffer = full_context[end_idx:]
         self._committed_offset = end_offset
 
-        local_spans = self.g2p.convert(raw_piece)
+        # Phonemize with held lookahead context intact so boundary homographs disambiguate accurately,
+        # then retain only spans originating inside the committed slice.
+        context_spans = self.g2p.convert(full_context)
+        local_spans = [s for s in context_spans if s.char_start < end_idx]
         shifted = tuple(
             PhonemeSpan(
                 word=s.word,
@@ -103,7 +104,7 @@ class StreamingMicroSpanBuffer:
                 phonemes=s.phonemes,
                 phoneme_ids=s.phoneme_ids,
                 char_start=start_offset + s.char_start,
-                char_end=start_offset + s.char_end,
+                char_end=start_offset + min(s.char_end, end_idx),
             )
             for s in local_spans
         )

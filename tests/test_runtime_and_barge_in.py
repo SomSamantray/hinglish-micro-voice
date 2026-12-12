@@ -110,11 +110,29 @@ def test_native_voice_dna_cloning_and_live_v2v_latency_and_telephony_framing() -
             engine.compile_vdna_native(clip, sample_rate=24_000, consent=False)
         assert exc.value.code == "CONSENT_REQUIRED"
 
-        # Consented 4s enrollment compiles in < 15 ms into a <= 2 KB cartridge
-        vdna_bytes, compile_ms = engine.compile_vdna_native(clip, sample_rate=24_000, consent=True, name="user_a")
+        # Consented 4s enrollment compiles in < 15 ms into a <= 2 KB cartridge portable across C++ & Python
+        vdna_bytes, compile_ms = engine.compile_vdna_native(
+            clip, sample_rate=24_000, consent=True, name="यूज़र_" + "अ" * 25
+        )
         assert compile_ms < 15.0, f"Voice-DNA compile took {compile_ms:.2f} ms (>= 15 ms)"
         assert len(vdna_bytes) <= 2048
-        engine.set_vdna(vdna_bytes)
+
+        from hmv.formats import VoiceDNA
+        from hmv.safety import decode_mulaw_8k, verify_watermark
+
+        parsed_vdna = VoiceDNA.from_bytes(vdna_bytes)
+        assert parsed_vdna.is_cloned and parsed_vdna.watermark_required
+        engine.set_vdna(parsed_vdna)
+
+        # C++-synthesized cloned speech must pass Python provenance watermark verification at 24 kHz and 8 kHz mu-law
+        engine.reset_stream()
+        cloned_chunks = engine.push_text_token(
+            "Kal subah office aana hai, pakka na? Yaar refund approve-karo please.", flush=True
+        )
+        cloned_wav = np.concatenate([c.pcm_24k for c in cloned_chunks])
+        assert verify_watermark(cloned_wav, parsed_vdna.watermark_key, sample_rate=24_000).detected
+        cloned_8k = decode_mulaw_8k(engine.to_8k_mulaw(cloned_wav))
+        assert verify_watermark(cloned_8k, parsed_vdna.watermark_key, sample_rate=8_000).detected
 
         # Live V2V 20 ms frame conversion executes within <= 25 ms and emits 16k PCM / 8k mu-law
         frame = clip[:480]  # 20 ms at 24 kHz

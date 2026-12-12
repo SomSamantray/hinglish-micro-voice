@@ -5,7 +5,7 @@
  */
 
 const OPEN_SPAN_TAIL = /(?:₹|Rs\.?|INR|\+91|\d[\d,./-]*|[A-Za-z\u0900-\u097F]+-)$/i;
-const SENTENCE_END = /[.!?।]\s*$/;
+const SENTENCE_END = /(?<!\bRs)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSt)[.!?।]\s*$/i;
 const HOMOGRAPHS = new Set(["main", "to", "is", "us", "hum"]);
 
 export class StreamingMicroSpanChunker {
@@ -41,15 +41,13 @@ export class StreamingMicroSpanChunker {
     while ((m = re.exec(this.buffer)) !== null) {
       boundaries.push(m.index + m[0].length);
     }
-    if (boundaries.length === 0) return [];
+    if (boundaries.length <= this.lookaheadWords) return [];
 
     const words = this.buffer.slice(0, boundaries[boundaries.length - 1]).trim().split(/\s+/);
     const firstClean = words[0].toLowerCase().replace(/[,;:]/g, "");
-    const needed = this.lookaheadWords + (HOMOGRAPHS.has(firstClean) ? 1 : 0);
-    if (words.length < needed) return [];
+    if (HOMOGRAPHS.has(firstClean) && words.length < this.lookaheadWords + 1) return [];
 
-    const commitIdx = boundaries.length - this.lookaheadWords;
-    if (commitIdx < 0) return [];
+    const commitIdx = boundaries.length - this.lookaheadWords - 1;
     const endIdx = boundaries[commitIdx];
     const candidate = this.buffer.slice(0, endIdx).trimEnd();
     if (OPEN_SPAN_TAIL.test(candidate)) return [];

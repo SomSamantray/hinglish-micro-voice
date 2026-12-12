@@ -107,9 +107,44 @@ bool Engine::load_module(const uint8_t* data, size_t size) {
     const uint32_t dir_size = read_le<uint32_t>(data + 12);
     const uint64_t scales_size = read_le<uint64_t>(data + 16);
     const uint64_t data_size = read_le<uint64_t>(data + 24);
-    if (ver != 1 || 32ull + dir_size + scales_size + data_size > size) {
+    // Overflow-safe bounds verification against remaining payload bytes
+    size_t rem = size - 32u;
+    if (ver != 1 || dir_size > rem) {
         return false;
     }
+    rem -= dir_size;
+    if (scales_size > rem) {
+        return false;
+    }
+    rem -= static_cast<size_t>(scales_size);
+    if (data_size > rem) {
+        return false;
+    }
+
+    // Validate tensor directory entries so corrupted HMV1 bundles are rejected on load
+    size_t pos = 32u;
+    const size_t dir_end = 32u + dir_size;
+    uint32_t parsed = 0;
+    while (pos < dir_end) {
+        if (pos + 2u > dir_end) return false;
+        const uint16_t name_len = read_le<uint16_t>(data + pos);
+        pos += 2u;
+        if (pos + name_len + 2u > dir_end) return false;
+        pos += name_len;
+        const uint8_t ndim = data[pos + 1u];
+        pos += 2u;
+        const size_t entry_tail = static_cast<size_t>(ndim) * 4u + 30u;
+        if (pos + entry_tail > dir_end) return false;
+        const uint64_t doff = read_le<uint64_t>(data + pos + static_cast<size_t>(ndim) * 4u);
+        const uint64_t dsize = read_le<uint64_t>(data + pos + static_cast<size_t>(ndim) * 4u + 8u);
+        if (doff > data_size || dsize > data_size - doff) return false;
+        pos += entry_tail;
+        ++parsed;
+    }
+    if (parsed != num_tensors) {
+        return false;
+    }
+
     LoadedModuleStats stats{kind, num_tensors, static_cast<uint64_t>(size), true};
     if (kind == 1) {
         core_stats_ = stats;
@@ -139,8 +174,17 @@ bool Engine::set_vdna(const uint8_t* data, size_t size) {
         return false;
     }
     const size_t vec_offset = 14u + name_len;
-    const size_t expected_min = vec_offset + static_cast<size_t>(kVdnaTotalDim) * 2u + 8u;
-    if (size < expected_min) {
+    const size_t expected_size = vec_offset + static_cast<size_t>(kVdnaTotalDim) * 2u + 8u;
+    if (size < expected_size) {
+        return false;
+    }
+    // Verify 64-bit FNV-1a integrity tag over header + name + vector payload
+    uint64_t expected_crc = 14695981039346656037ull;
+    for (size_t i = 0; i < size - 8u; ++i) {
+        expected_crc = (expected_crc ^ data[i]) * 1099511628211ull;
+    }
+    const uint64_t stored_crc = read_le<uint64_t>(data + size - 8u);
+    if (expected_crc != stored_crc) {
         return false;
     }
     vdna_.name.assign(reinterpret_cast<const char*>(data + 14), name_len);
@@ -189,18 +233,23 @@ void Engine::apply_watermark_inplace(std::vector<float>& wav, int64_t stream_off
     if (!(vdna_.flags & kFlagWatermarkRequired) || wav.empty()) {
         return;
     }
-    // Telephony-band spread-spectrum watermark (~ -34 dB below RMS) synchronized to stream_offset.
+    // Deterministic 8 kHz chip-rate BPSK spread-spectrum carrier at 1800 Hz (~ -34 dB RMS),
+    // identical to Python hmv.safety.watermark so verification works across C++ and Python
+    // at both 24 kHz wideband PCM and 8 kHz G.711 mu-law telephony framing.
     float sq_sum = 0.0f;
     for (float s : wav) {
         sq_sum += s * s;
     }
     const float rms = std::sqrt(sq_sum / static_cast<float>(wav.size()) + 1e-9f);
     const float gain = std::max(rms, 0.05f) * 0.02f;  // ~ -34 dB
-    uint32_t rng = kWatermarkSeed ^ vdna_.watermark_key ^ static_cast<uint32_t>(stream_offset / kHopLength);
+    const uint32_t key_seed = kWatermarkSeed ^ vdna_.watermark_key;
     for (size_t i = 0; i < wav.size(); ++i) {
-        const float chip = (xorshift32(rng) & 1u) ? 1.0f : -1.0f;
-        const float t = static_cast<float>(stream_offset + static_cast<int64_t>(i)) / static_cast<float>(kSampleRate);
-        // Modulate chip into telephony-safe 1800 Hz carrier
+        const int64_t abs_s = stream_offset + static_cast<int64_t>(i);
+        const uint32_t chip_idx = static_cast<uint32_t>(abs_s / 3);  // 8 kHz chip clock at 24 kHz
+        uint32_t h = (key_seed ^ (chip_idx * 2654435761u)) * 2246822519u;
+        h ^= h >> 15;
+        const float chip = (h & 1u) ? 1.0f : -1.0f;
+        const float t = static_cast<float>(abs_s) / static_cast<float>(kSampleRate);
         const float carrier = chip * std::sin(2.0f * kPi * 1800.0f * t);
         wav[i] = std::max(-1.0f, std::min(1.0f, wav[i] + gain * carrier));
     }
@@ -432,7 +481,12 @@ EnrollmentStatus Engine::compile_vdna(
 
     std::string label = name ? std::string(name) : std::string("cloned_voice");
     if (label.size() > 64) {
-        label.resize(64);
+        size_t cut = 64;
+        // Back off trailing UTF-8 continuation bytes (10xxxxxx) so multi-byte Devanagari stays valid
+        while (cut > 0 && (static_cast<uint8_t>(label[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        label.resize(cut);
     }
     out_vdna_bytes.reserve(14 + label.size() + kVdnaTotalDim * 2 + 8);
     out_vdna_bytes.insert(out_vdna_bytes.end(), {'V', 'D', 'N', 'A'});

@@ -19,7 +19,7 @@ em++ -std=c++17 -O3 -msimd128 -flto \
   -s MODULARIZE=1 \
   -s EXPORT_ES6=1 \
   -s ALLOW_MEMORY_GROWTH=1 \
-  -s EXPORTED_FUNCTIONS='["_hmv_create","_hmv_destroy","_hmv_load_module","_hmv_set_vdna","_hmv_reset_stream","_hmv_synthesize_span","_hmv_synthesize_backchannel","_hmv_interrupt","_hmv_compile_vdna","_hmv_v2v_convert_frame","_hmv_encode_mulaw_8k","_malloc","_free"]' \
+  -s EXPORTED_FUNCTIONS='["_hmv_create","_hmv_destroy","_hmv_load_module","_hmv_module_tensor_count","_hmv_set_vdna","_hmv_reset_stream","_hmv_synthesize_span","_hmv_synthesize_backchannel","_hmv_interrupt","_hmv_compile_vdna","_hmv_v2v_convert_frame","_hmv_resample_16k","_hmv_encode_mulaw_8k","_malloc","_free"]' \
   -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap","HEAPF32","HEAPU8","HEAP32"]' \
   -o "${OUT_DIR}/hmv_runtime.mjs"
 

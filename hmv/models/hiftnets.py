@@ -73,9 +73,6 @@ class HarmonicISTFTVocoder(nn.Module):
         # f0_hz: (B, T), energy: (B, T)
         bsz, steps = f0_hz.shape
         device = f0_hz.device
-        t_sec = torch.arange(steps, device=device, dtype=f0_hz.dtype) * (
-            self.hop_length / float(self.sample_rate)
-        )
         phase_base = 2.0 * math.pi * torch.cumsum(f0_hz.clamp(min=50.0, max=600.0), dim=1) * (
             self.hop_length / float(self.sample_rate)
         )
@@ -121,16 +118,22 @@ class HarmonicISTFTVocoder(nn.Module):
         mag = torch.exp(log_mag.clamp(min=-8.0, max=3.0)).transpose(1, 2)
         phase = math.pi * torch.tanh(phase_raw).transpose(1, 2)
         spec = torch.polar(mag, phase)
-
-        target_len = max(self.n_fft, acoustic_latents.shape[1] * self.hop_length)
+        orig_frames = acoustic_latents.shape[1]
+        # Ensure at least 3 STFT frames so center=True torch.istft never emits short-signal warnings.
+        if spec.shape[-1] < 3:
+            spec = F.pad(spec, (0, 3 - spec.shape[-1]), mode="replicate")
+        target_len = max(self.hop_length, orig_frames * self.hop_length)
         wav = torch.istft(
             spec,
             n_fft=self.n_fft,
             hop_length=self.hop_length,
             win_length=self.n_fft,
             window=self.hann_window.to(spec.device),
-            length=target_len,
             center=True,
         )
+        if wav.shape[-1] >= target_len:
+            wav = wav[:, :target_len]
+        else:
+            wav = F.pad(wav, (0, target_len - wav.shape[-1]))
         wav = torch.tanh(wav)
         return wav, mag

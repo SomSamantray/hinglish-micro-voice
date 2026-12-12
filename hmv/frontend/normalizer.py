@@ -132,6 +132,7 @@ _TOKEN_RE = re.compile(
     r"(?P<currency>(?:₹|Rs\.?\s?|INR\s?)\d[\d,]*(?:\.\d+)?(?:\s?(?:lakh|lakhs|crore|crores|cr|k))?)"
     r"|(?P<phone>\+91[\s-]?\d{5}[\s-]?\d{5})"
     r"|(?P<date>\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b)"
+    r"|(?P<mixed_acronym>\bV2V\b)"
     r"|(?P<alnum_code>\b[A-Z]{1,3}\d{1,2}\b)"
     r"|(?P<number>\b\d[\d,]*(?:\.\d+)?\b)"
     r"|(?P<word>[\u0900-\u097FA-Za-z]+(?:-[\u0900-\u097FA-Za-z]+)*)"
@@ -171,11 +172,13 @@ def normalize_indic_text(text: str) -> Tuple[str, List[NormalizedToken]]:
         elif kind == "date":
             d, mo, yr = re.split(r"[/-]", raw)
             expanded = _expand_date(d, mo, yr)
+        elif kind == "mixed_acronym":
+            expanded = _ACRONYMS[raw.upper()]
         elif kind == "alnum_code":
             if raw.upper() in _ACRONYMS:
                 expanded = _ACRONYMS[raw.upper()]
             else:
-                letters = " ".join(_LETTER_NAMES.get(c, c.lower()) for c in raw if c.isalpha())
+                letters = " ".join(_LETTER_NAMES.get(c.upper(), c.lower()) for c in raw if c.isalpha())
                 digits = number_to_indian_words(int("".join(c for c in raw if c.isdigit())))
                 expanded = f"{letters} {digits}".strip()
         elif kind == "number":

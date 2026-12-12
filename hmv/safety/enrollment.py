@@ -38,6 +38,8 @@ def assess_reference_clip(
     min_snr_db: float = 10.0,
 ) -> tuple[float, float]:
     """Compute active speech duration (VAD) and estimated SNR in dB on a reference clip."""
+    if sample_rate <= 0:
+        raise EnrollmentError("INVALID_INPUT", f"sample_rate must be positive, got {sample_rate}.")
     x = np.asarray(audio, dtype=np.float32).reshape(-1)
     if x.size == 0 or not np.isfinite(x).all():
         raise EnrollmentError("INSUFFICIENT_CLEAN_SPEECH", "Reference audio is empty or non-finite.")

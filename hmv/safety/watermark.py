@@ -28,24 +28,16 @@ def _telephony_bandpass(signal: np.ndarray, sample_rate: int) -> np.ndarray:
 
 
 def _generate_pn_carrier(num_samples: int, sample_rate: int, watermark_key: int) -> np.ndarray:
-    """Generate deterministic bandpass spread-spectrum PN carrier synchronized to 24 kHz clock."""
-    # Generate carrier at a fixed 8 kHz chip rate and upsample to sample_rate so
-    # detection works identically at 24 kHz PCM, 16 kHz PCM, and 8 kHz mu-law.
-    chip_rate = 8_000
-    n_chips = max(64, int(round(num_samples * chip_rate / float(sample_rate))))
-    seed = (WATERMARK_MAGIC_SEED ^ (watermark_key & 0xFFFFFFFF)) & 0xFFFFFFFF
-    rng = np.random.default_rng(seed)
-    chips = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=n_chips)
-    chips_bp = _telephony_bandpass(chips, chip_rate)
-    if sample_rate == chip_rate:
-        carrier = chips_bp
-    else:
-        up = sample_rate // np.gcd(sample_rate, chip_rate)
-        down = chip_rate // np.gcd(sample_rate, chip_rate)
-        carrier = resample_poly(chips_bp, up, down).astype(np.float32)
-    if carrier.size < num_samples:
-        carrier = np.pad(carrier, (0, num_samples - carrier.size))
-    carrier = carrier[:num_samples]
+    """Generate deterministic 8 kHz chip-rate 1800 Hz BPSK carrier matching the C++17 runtime."""
+    key_seed = np.uint32((WATERMARK_MAGIC_SEED ^ (watermark_key & 0xFFFFFFFF)) & 0xFFFFFFFF)
+    idx = np.arange(num_samples, dtype=np.int64)
+    # Map sample index to the canonical 8 kHz chip index (identical at 24 kHz, 16 kHz, and 8 kHz)
+    chip_idx = np.floor(idx * (8_000.0 / float(sample_rate))).astype(np.uint32)
+    h = np.uint32(key_seed ^ (chip_idx * np.uint32(2654435761))) * np.uint32(2246822519)
+    h = h ^ (h >> np.uint32(15))
+    chips = np.where((h & np.uint32(1)) != 0, 1.0, -1.0).astype(np.float32)
+    t = idx.astype(np.float32) / float(sample_rate)
+    carrier = chips * np.sin(2.0 * np.pi * 1800.0 * t).astype(np.float32)
     carrier /= np.sqrt(np.mean(carrier ** 2) + 1e-12)
     return carrier
 

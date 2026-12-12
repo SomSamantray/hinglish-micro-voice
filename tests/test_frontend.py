@@ -32,12 +32,19 @@ def test_devanagari_homographs_dates_and_otps() -> None:
     langs = [s.lang for s in dev_spans]
     assert langs == ["hi", "hi", "en", "hi", "hi"]
 
-    # Homograph "main" disambiguated by lexical context
+    # Homograph "main" disambiguated by lexical context; unknown English defaults to "en"
     hi_main = g2p.convert("main kal aaunga")[0]
-    en_main = g2p.convert("main road please")[0]
+    en_main = g2p.convert("main street")[0]
+    hello_world = g2p.convert("Hello world")
     assert hi_main.lang == "hi"
     assert en_main.lang == "en"
+    assert [s.lang for s in hello_world] == ["en", "en"]
     assert hi_main.phonemes != en_main.phonemes
+
+    # Mixed acronyms like V2V and lowercase alnum codes like q3 expand accurately
+    norm_acr, _ = normalize_indic_text("Test V2V mode q3 report")
+    assert "vee to vee" in norm_acr
+    assert "cue three" in norm_acr
 
     # Dates and OTP digit expansion
     norm_meta, _ = normalize_indic_text("Meeting 15/08/2026 ko hai, OTP 482910 hai.")
@@ -47,7 +54,13 @@ def test_devanagari_homographs_dates_and_otps() -> None:
 
 def test_streaming_micro_span_holds_currency_and_homographs() -> None:
     streamer = StreamingMicroSpanBuffer(lookahead_words=1)
-    # Feed sub-word BPE pieces of a currency token; must not commit mid-number
+    # Feed sub-word BPE pieces of a currency token including Rs. abbreviation; must not commit mid-number
+    assert streamer.push("Rs. ") == []
+    assert streamer.push("1,50,000 ") == []
+    rs_chunks = streamer.push("hai ") + streamer.flush()
+    assert "".join(c.raw_text for c in rs_chunks) == "Rs. 1,50,000 hai "
+
+    streamer.reset()
     assert streamer.push("₹") == []
     assert streamer.push("1,") == []
     assert streamer.push("50,") == []
@@ -62,13 +75,12 @@ def test_streaming_micro_span_holds_currency_and_homographs() -> None:
     all_words = [s.word for c in all_chunks for s in c.spans]
     assert "lakh" in all_words and "rupees" in all_words
 
-    # Ambiguous opening homograph waits for right context before committing
+    # Lookahead reserves trailing word rather than committing it early
     streamer.reset()
-    assert streamer.push("main ") == []
-    chunks = streamer.push("kal aaunga") + streamer.flush()
-    first_span = chunks[0].spans[0]
-    assert first_span.word == "main"
-    assert first_span.lang == "hi"
+    early = streamer.push("Hello main ")
+    assert [c.raw_text for c in early] == ["Hello "]
+    rest = streamer.push("kal aaunga") + streamer.flush()
+    assert rest[0].spans[0].word == "main" and rest[0].spans[0].lang == "hi"
 
 
 def test_frontend_packed_assets_and_builtin_vdna_sizes() -> None:

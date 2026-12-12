@@ -6,12 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hmv.formats import ModuleKind, VDNA_TOTAL_DIM, make_builtin_personas
+from hmv.formats import ModuleKind, make_builtin_personas
 from hmv.models import CoreLiveReflexTTS
 from hmv.models.live_v2v import CausalLiveV2VHead
 from hmv.models.voice_dna import SlimVoiceDNACloner
@@ -110,28 +109,46 @@ class ResumableColabTrainer:
             raise RuntimeError("No pre-extracted feature shards found for Stage 1 training")
 
         last_loss = 0.0
-        for step in range(start_step + 1, start_step + steps + 1):
+        use_amp = self.device.type == "cuda"
+        opt.zero_grad(set_to_none=True)
+        for idx, step in enumerate(range(start_step + 1, start_step + steps + 1), start=1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             phonemes = torch.from_numpy(shard["phoneme_ids"]).long().to(self.device)
             vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
             target_latents = torch.from_numpy(shard["target_latents"]).float().to(self.device)
-
-            opt.zero_grad(set_to_none=True)
-            enc, _ = self.core.encode_phonemes(phonemes, vdna)
-            # Align encoder sequence length to cached target frames for MeanFlow velocity loss
             t_frames = target_latents.shape[1]
-            content = F.interpolate(enc.transpose(1, 2), size=t_frames, mode="nearest").transpose(1, 2)
-            z0 = torch.randn_like(target_latents) * 0.25
-            r = torch.zeros(phonemes.shape[0], device=self.device)
-            t = torch.ones(phonemes.shape[0], device=self.device)
-            pred_vel, pred_f0, pred_en = self.core.meanflow.predict_velocity(z0, content, vdna, r, t)
-            target_vel = target_latents - z0
-            loss = F.mse_loss(pred_vel, target_vel) + 0.01 * (pred_f0.mean() * 0.0 + pred_en.mean() * 0.0)
+
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
+                enc, pred_dur = self.core.encode_phonemes(phonemes, vdna)
+                content = F.interpolate(enc.transpose(1, 2), size=t_frames, mode="nearest").transpose(1, 2)
+                z0 = torch.randn_like(target_latents) * 0.25
+                r = torch.zeros(phonemes.shape[0], device=self.device)
+                t = torch.ones(phonemes.shape[0], device=self.device)
+                pred_vel, pred_f0, pred_en = self.core.meanflow.predict_velocity(z0, content, vdna, r, t)
+                target_vel = target_latents - z0
+                pred_latents = z0 + pred_vel
+                formant_vec = vdna[:, 128:192]
+                _, pred_mag = self.core.vocoder(pred_latents, pred_f0, pred_en, formant_vec)
+
+                target_f0 = torch.full_like(pred_f0, 165.0)
+                target_en = torch.full_like(pred_en, 0.30)
+                target_dur = torch.full_like(pred_dur.float(), max(2.0, t_frames / max(1, phonemes.shape[1])))
+
+                loss = (
+                    F.mse_loss(pred_vel, target_vel)
+                    + 0.01 * F.mse_loss(pred_f0 / 200.0, target_f0 / 200.0)
+                    + 0.05 * F.mse_loss(pred_en, target_en)
+                    + 0.01 * F.mse_loss(pred_dur.float(), target_dur)
+                    + 0.05 * pred_mag.mean()
+                ) / float(max(1, self.config.grad_accum_steps))
+
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.core.parameters(), 1.0)
-            opt.step()
-            last_loss = float(loss.item())
-            if step % max(1, min(steps, self.config.checkpoint_every_steps)) == 0:
+            if idx % max(1, self.config.grad_accum_steps) == 0 or idx == steps:
+                torch.nn.utils.clip_grad_norm_(self.core.parameters(), 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+            last_loss = float(loss.item() * max(1, self.config.grad_accum_steps))
+            if step % max(1, self.config.checkpoint_every_steps) == 0:
                 self.save_checkpoint(1, step, self.core, opt, {"loss": last_loss})
 
         self.save_checkpoint(1, start_step + steps, self.core, opt, {"loss": last_loss})
@@ -145,6 +162,7 @@ class ResumableColabTrainer:
         start_step = self.load_checkpoint(2, self.cloner, opt)
         shard_ids = self.shards.list_shards()
         last_loss = 0.0
+        use_amp = self.device.type == "cuda"
 
         for step in range(start_step + 1, start_step + steps + 1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
@@ -153,14 +171,17 @@ class ResumableColabTrainer:
             accent_labels = torch.from_numpy(shard["accent_labels"]).long().to(self.device)
 
             opt.zero_grad(set_to_none=True)
-            out = self.cloner(mel, grl_lambda=0.5)
-            cos_loss = 1.0 - F.cosine_similarity(out["timbre"], teacher_vdna[:, :128], dim=-1).mean()
-            vec_mse = F.mse_loss(out["vdna_vec"], teacher_vdna)
-            adv_loss = F.cross_entropy(out["accent_logits"], accent_labels)
-            loss = cos_loss + vec_mse + 0.1 * adv_loss
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
+                out = self.cloner(mel, grl_lambda=0.5)
+                cos_loss = 1.0 - F.cosine_similarity(out["timbre"], teacher_vdna[:, :128], dim=-1).mean()
+                vec_mse = F.mse_loss(out["vdna_vec"], teacher_vdna)
+                adv_loss = F.cross_entropy(out["accent_logits"], accent_labels)
+                loss = cos_loss + vec_mse + 0.1 * adv_loss
             loss.backward()
             opt.step()
             last_loss = float(loss.item())
+            if step % max(1, self.config.checkpoint_every_steps) == 0:
+                self.save_checkpoint(2, step, self.cloner, opt, {"loss": last_loss})
 
         self.save_checkpoint(2, start_step + steps, self.cloner, opt, {"loss": last_loss})
         return {"stage": 2.0, "step": float(start_step + steps), "loss": last_loss}
@@ -173,11 +194,11 @@ class ResumableColabTrainer:
         start_step = self.load_checkpoint(3, self.v2v, opt)
         shard_ids = self.shards.list_shards()
         last_loss = 0.0
+        use_amp = self.device.type == "cuda"
 
         for step in range(start_step + 1, start_step + steps + 1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             clean_mel = torch.from_numpy(shard["ref_mel"]).float().to(self.device)
-            # Simulate street/fan ambient noise augmentation (5-10 dB SNR)
             noisy_mel = clean_mel + torch.randn_like(clean_mel) * 0.25
             phonemes = torch.from_numpy(shard["phoneme_ids"]).long().to(self.device)
             vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
@@ -189,11 +210,14 @@ class ResumableColabTrainer:
                 ).transpose(1, 2)
 
             opt.zero_grad(set_to_none=True)
-            out = self.v2v(noisy_mel)
-            loss = F.mse_loss(out["content_frames"], target_content)
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
+                out = self.v2v(noisy_mel)
+                loss = F.mse_loss(out["content_frames"], target_content)
             loss.backward()
             opt.step()
             last_loss = float(loss.item())
+            if step % max(1, self.config.checkpoint_every_steps) == 0:
+                self.save_checkpoint(3, step, self.v2v, opt, {"loss": last_loss})
 
         self.save_checkpoint(3, start_step + steps, self.v2v, opt, {"loss": last_loss})
         return {"stage": 3.0, "step": float(start_step + steps), "loss": last_loss}

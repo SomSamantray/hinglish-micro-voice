@@ -135,6 +135,12 @@ HMV_API size_t hmv_resample_16k(
     return res.size();
 }
 
+HMV_API uint32_t hmv_module_tensor_count(void* handle, int32_t kind) {
+    if (!handle) return 0;
+    const auto& s = static_cast<hmv::Engine*>(handle)->module_stats(kind);
+    return s.loaded ? s.num_tensors : 0u;
+}
+
 HMV_API size_t hmv_encode_mulaw_8k(
     const float* pcm_24k,
     size_t num_samples,

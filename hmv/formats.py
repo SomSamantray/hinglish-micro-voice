@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Dict, List, Tuple
 
 import numpy as np
+
+
+def _fnv1a_64(data: bytes) -> bytes:
+    """Deterministic 64-bit FNV-1a integrity tag matching the zero-dependency C++17 runtime."""
+    h = 14695981039346656037
+    for b in data:
+        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return struct.pack("<Q", h)
 
 # Self-contained on-disk byte budgets (including native/WASM SIMD runtime binary).
 MAX_RUNTIME_BIN_BYTES = 700_000        # <= 0.70 MB compiled runtime library
@@ -81,7 +88,11 @@ class VoiceDNA:
         return np.concatenate([self.timbre, self.formant, self.prosody], axis=0)
 
     def to_bytes(self) -> bytes:
-        name_bytes = self.name.encode("utf-8")[:64]
+        raw_name = self.name.encode("utf-8")
+        if len(raw_name) > 64:
+            # Truncate cleanly on UTF-8 codepoint boundary so Devanagari names never split mid-char.
+            raw_name = raw_name[:64].decode("utf-8", errors="ignore").encode("utf-8")
+        name_bytes = raw_name
         vec_fp16 = self.as_vector().astype(np.float16).tobytes()
         header = struct.pack(
             "<4sBBHIH",
@@ -93,7 +104,7 @@ class VoiceDNA:
             VDNA_TOTAL_DIM,
         )
         body = header + name_bytes + vec_fp16
-        crc = hashlib.blake2b(body, digest_size=8).digest()
+        crc = _fnv1a_64(body)
         out = body + crc
         if len(out) > MAX_VDNA_BYTES:
             raise ValueError(f"VoiceDNA cartridge exceeds {MAX_VDNA_BYTES} bytes: {len(out)}")
@@ -104,7 +115,7 @@ class VoiceDNA:
         if len(data) < 22:
             raise ValueError("Truncated VoiceDNA cartridge")
         body, crc = data[:-8], data[-8:]
-        if hashlib.blake2b(body, digest_size=8).digest() != crc:
+        if _fnv1a_64(body) != crc:
             raise ValueError("VoiceDNA checksum mismatch")
         magic, ver, name_len, flags, wm_key, total_dim = struct.unpack("<4sBBHIH", body[:14])
         if magic != VDNA_MAGIC or ver != VDNA_VERSION or total_dim != VDNA_TOTAL_DIM:
