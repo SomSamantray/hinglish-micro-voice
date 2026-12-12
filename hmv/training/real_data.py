@@ -161,23 +161,30 @@ def pack_utterances_to_shards(
             return sid
         bsz = len(items)
         ph_arr = np.zeros((bsz, max_phonemes), dtype=np.int64)
+        ph_len_arr = np.zeros((bsz,), dtype=np.int64)
         lat_arr = np.zeros((bsz, max_frames, N_MELS), dtype=np.float32)
         mag_arr = np.zeros((bsz, N_FFT // 2 + 1, max_frames), dtype=np.float32)
         mel_arr = np.zeros((bsz, N_MELS, max_frames), dtype=np.float32)
         f0_arr = np.full((bsz, max_frames), 150.0, dtype=np.float32)
         en_arr = np.full((bsz, max_frames), 0.15, dtype=np.float32)
+        frame_len_arr = np.zeros((bsz,), dtype=np.int64)
+        wav_arr = np.zeros((bsz, max_frames * HOP_LENGTH), dtype=np.float32)
         vdna_arr = np.zeros((bsz, VDNA_TOTAL_DIM), dtype=np.float32)
         acc_arr = np.zeros((bsz,), dtype=np.int64)
 
         for i, item in enumerate(items):
             p = item["phoneme_ids"][:max_phonemes]
             ph_arr[i, : p.size] = p
+            ph_len_arr[i] = max(1, int(p.size))
             tf = min(max_frames, item["log_mel"].shape[1])
+            frame_len_arr[i] = max(3, int(tf))
             mel_arr[i, :, :tf] = item["log_mel"][:, :tf]
             lat_arr[i, :tf, :] = item["log_mel"][:, :tf].T
             mag_arr[i, :, :tf] = item["mag"][:, :tf]
             f0_arr[i, :tf] = item["f0"][:tf]
             en_arr[i, :tf] = item["energy"][:tf]
+            w = item["wav"][: tf * HOP_LENGTH]
+            wav_arr[i, : w.size] = w
             vdna_arr[i] = item["teacher_vdna"]
             acc_arr[i] = int(item["accent_label"])
 
@@ -185,8 +192,11 @@ def pack_utterances_to_shards(
             sid,
             {
                 "phoneme_ids": ph_arr,
+                "phoneme_lens": ph_len_arr,
                 "target_latents": lat_arr,
                 "target_mag": mag_arr,
+                "target_wav": wav_arr,
+                "frame_lens": frame_len_arr,
                 "ref_mel": mel_arr,
                 "target_f0": f0_arr,
                 "target_energy": en_arr,
@@ -217,6 +227,7 @@ def pack_utterances_to_shards(
         bucket.append(
             {
                 "phoneme_ids": ph_ids,
+                "wav": wav,
                 "log_mel": feats["log_mel"],
                 "mag": feats["mag"],
                 "f0": feats["f0"],

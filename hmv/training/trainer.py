@@ -18,6 +18,28 @@ from hmv.quant import pack_module_to_hmv
 from hmv.training.datasets import ShardStore
 
 
+def _multi_res_stft_loss(pred_wav: torch.Tensor, target_wav: torch.Tensor) -> torch.Tensor:
+    """Multi-resolution STFT spectral convergence + log-magnitude loss driving phase coherence."""
+    pred_f32 = pred_wav.float()
+    tgt_f32 = target_wav.float()
+    min_len = min(pred_f32.shape[-1], tgt_f32.shape[-1])
+    pred_f32 = pred_f32[:, :min_len]
+    tgt_f32 = tgt_f32[:, :min_len]
+    total = pred_f32.new_tensor(0.0)
+    for n_fft, hop in ((256, 64), (512, 128), (1024, 256)):
+        if min_len < n_fft:
+            continue
+        win = torch.hann_window(n_fft, device=pred_f32.device)
+        p_spec = torch.stft(pred_f32, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
+        t_spec = torch.stft(tgt_f32, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
+        p_mag = torch.abs(p_spec) + 1e-5
+        t_mag = torch.abs(t_spec) + 1e-5
+        sc = torch.norm(t_mag - p_mag, p="fro") / (torch.norm(t_mag, p="fro") + 1e-5)
+        log_l1 = F.l1_loss(torch.log(p_mag), torch.log(t_mag))
+        total = total + sc + log_l1
+    return total / 3.0
+
+
 @dataclass
 class ColabStageConfig:
     work_dir: Path
@@ -99,11 +121,12 @@ class ResumableColabTrainer:
         for p in self.core.parameters():
             p.requires_grad = False
 
-    def train_stage1(self, steps: int = 2) -> Dict[str, float]:
+    def train_stage1(self, steps: int = 2, log_every: int = 0) -> Dict[str, float]:
         """Stage 1: Multi-speaker Voice-DNA manifold + 1-Step MeanFlow + HiFTNet core training."""
         self.core.train()
-        opt = torch.optim.AdamW(self.core.parameters(), lr=self.config.lr)
+        opt = torch.optim.AdamW(self.core.parameters(), lr=self.config.lr, weight_decay=1e-2)
         start_step = self.load_checkpoint(1, self.core, opt)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=self.config.lr * 0.1)
         shard_ids = self.shards.list_shards()
         if not shard_ids:
             raise RuntimeError("No pre-extracted feature shards found for Stage 1 training")
@@ -116,19 +139,43 @@ class ResumableColabTrainer:
             phonemes = torch.from_numpy(shard["phoneme_ids"]).long().to(self.device)
             vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
             target_latents = torch.from_numpy(shard["target_latents"]).float().to(self.device)
-            t_frames = target_latents.shape[1]
+            bsz, t_frames, _ = target_latents.shape
+
+            if "frame_lens" in shard:
+                frame_lens = torch.from_numpy(shard["frame_lens"]).long().to(self.device)
+                frame_mask = (torch.arange(t_frames, device=self.device).unsqueeze(0) < frame_lens.unsqueeze(1)).float()
+            else:
+                frame_lens = torch.full((bsz,), t_frames, device=self.device, dtype=torch.long)
+                frame_mask = torch.ones((bsz, t_frames), device=self.device)
 
             with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
                 enc, pred_dur = self.core.encode_phonemes(phonemes, vdna)
-                content = F.interpolate(enc.transpose(1, 2), size=t_frames, mode="nearest").transpose(1, 2)
+                # Align each item's valid phoneme sequence cleanly to its valid frame span
+                if "phoneme_lens" in shard:
+                    ph_lens = torch.from_numpy(shard["phoneme_lens"]).long().to(self.device)
+                    aligned = []
+                    for b in range(bsz):
+                        plen = max(1, int(ph_lens[b].item()))
+                        flen = max(3, int(frame_lens[b].item()))
+                        seg = F.interpolate(
+                            enc[b : b + 1, :plen, :].transpose(1, 2), size=flen, mode="nearest"
+                        ).transpose(1, 2)
+                        if flen < t_frames:
+                            seg = F.pad(seg, (0, 0, 0, t_frames - flen))
+                        aligned.append(seg[0])
+                    content = torch.stack(aligned, dim=0)
+                else:
+                    ph_lens = torch.full((bsz,), phonemes.shape[1], device=self.device, dtype=torch.long)
+                    content = F.interpolate(enc.transpose(1, 2), size=t_frames, mode="nearest").transpose(1, 2)
+
                 z0 = torch.randn_like(target_latents) * 0.25
-                r = torch.zeros(phonemes.shape[0], device=self.device)
-                t = torch.ones(phonemes.shape[0], device=self.device)
+                r = torch.zeros(bsz, device=self.device)
+                t = torch.ones(bsz, device=self.device)
                 pred_vel, pred_f0, pred_en = self.core.meanflow.predict_velocity(z0, content, vdna, r, t)
                 target_vel = target_latents - z0
                 pred_latents = z0 + pred_vel
                 formant_vec = vdna[:, 128:192]
-                _, pred_mag = self.core.vocoder(pred_latents, pred_f0, pred_en, formant_vec)
+                pred_wav, pred_mag = self.core.vocoder(pred_latents, pred_f0, pred_en, formant_vec)
 
                 target_f0 = (
                     torch.from_numpy(shard["target_f0"]).float().to(self.device)
@@ -140,23 +187,37 @@ class ResumableColabTrainer:
                     if "target_energy" in shard
                     else torch.full_like(pred_en, 0.30)
                 )
-                target_dur = torch.full_like(pred_dur.float(), max(2.0, t_frames / max(1, phonemes.shape[1])))
+                dur_targets = torch.clamp(frame_lens.float() / ph_lens.float().clamp(min=1.0), min=2.0, max=16.0)
+                target_dur = dur_targets.unsqueeze(1).expand_as(pred_dur).float()
+
+                mask_sum = frame_mask.sum().clamp(min=1.0)
+                vel_loss = (((pred_vel - target_vel) ** 2).mean(dim=-1) * frame_mask).sum() / mask_sum
+                f0_loss = ((((pred_f0 - target_f0) / 200.0) ** 2) * frame_mask).sum() / mask_sum
+                en_loss = (((pred_en - target_en) ** 2) * frame_mask).sum() / mask_sum
+                dur_loss = F.mse_loss(pred_dur.float(), target_dur)
 
                 if "target_mag" in shard:
                     target_mag = torch.from_numpy(shard["target_mag"]).float().to(self.device)
-                    voc_loss = (
-                        F.l1_loss(torch.log(pred_mag + 1e-4), torch.log(target_mag + 1e-4))
-                        + 0.1 * F.l1_loss(pred_mag, target_mag)
+                    m3 = frame_mask.unsqueeze(1)
+                    mag_l1 = (torch.abs(torch.log(pred_mag + 1e-4) - torch.log(target_mag + 1e-4)) * m3).sum() / (
+                        m3.sum() * pred_mag.shape[1] + 1e-5
                     )
+                    voc_loss = mag_l1
                 else:
                     voc_loss = 0.05 * pred_mag.mean()
 
+                if "target_wav" in shard:
+                    target_wav = torch.from_numpy(shard["target_wav"]).float().to(self.device)
+                    wav_mask = frame_mask.repeat_interleave(self.core.config.hop_length, dim=1)[:, : pred_wav.shape[-1]]
+                    stft_loss = _multi_res_stft_loss(pred_wav * wav_mask, target_wav[:, : pred_wav.shape[-1]] * wav_mask)
+                    voc_loss = voc_loss + stft_loss
+
                 loss = (
-                    F.mse_loss(pred_vel, target_vel)
-                    + 0.05 * F.mse_loss(pred_f0 / 200.0, target_f0 / 200.0)
-                    + 0.10 * F.mse_loss(pred_en, target_en)
-                    + 0.01 * F.mse_loss(pred_dur.float(), target_dur)
-                    + 0.50 * voc_loss
+                    vel_loss
+                    + 0.10 * f0_loss
+                    + 0.20 * en_loss
+                    + 0.02 * dur_loss
+                    + 0.75 * voc_loss
                 ) / float(max(1, self.config.grad_accum_steps))
 
             loss.backward()
@@ -164,14 +225,17 @@ class ResumableColabTrainer:
                 torch.nn.utils.clip_grad_norm_(self.core.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+            scheduler.step()
             last_loss = float(loss.item() * max(1, self.config.grad_accum_steps))
+            if log_every > 0 and (idx == 1 or idx % log_every == 0 or idx == steps):
+                print(f"[stage1] step={step} ({idx}/{steps}) loss={last_loss:.4f}", flush=True)
             if step % max(1, self.config.checkpoint_every_steps) == 0:
                 self.save_checkpoint(1, step, self.core, opt, {"loss": last_loss})
 
         self.save_checkpoint(1, start_step + steps, self.core, opt, {"loss": last_loss})
         return {"stage": 1.0, "step": float(start_step + steps), "loss": last_loss}
 
-    def train_stage2(self, steps: int = 2) -> Dict[str, float]:
+    def train_stage2(self, steps: int = 2, log_every: int = 0) -> Dict[str, float]:
         """Stage 2: Distill <= 1.1 MB Voice-DNA cloner against frozen Stage 1 manifold."""
         self.freeze_stage1_core()
         self.cloner.train()
@@ -181,7 +245,7 @@ class ResumableColabTrainer:
         last_loss = 0.0
         use_amp = self.device.type == "cuda"
 
-        for step in range(start_step + 1, start_step + steps + 1):
+        for idx, step in enumerate(range(start_step + 1, start_step + steps + 1), start=1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             mel = torch.from_numpy(shard["ref_mel"]).float().to(self.device)
             teacher_vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
@@ -197,13 +261,15 @@ class ResumableColabTrainer:
             loss.backward()
             opt.step()
             last_loss = float(loss.item())
+            if log_every > 0 and (idx == 1 or idx % log_every == 0 or idx == steps):
+                print(f"[stage2] step={step} ({idx}/{steps}) loss={last_loss:.4f}", flush=True)
             if step % max(1, self.config.checkpoint_every_steps) == 0:
                 self.save_checkpoint(2, step, self.cloner, opt, {"loss": last_loss})
 
         self.save_checkpoint(2, start_step + steps, self.cloner, opt, {"loss": last_loss})
         return {"stage": 2.0, "step": float(start_step + steps), "loss": last_loss}
 
-    def train_stage3(self, steps: int = 2) -> Dict[str, float]:
+    def train_stage3(self, steps: int = 2, log_every: int = 0) -> Dict[str, float]:
         """Stage 3: Train <= 1.8 MB causal Live V2V head with noise aug against frozen Stage 1 core."""
         self.freeze_stage1_core()
         self.v2v.train()
@@ -213,7 +279,7 @@ class ResumableColabTrainer:
         last_loss = 0.0
         use_amp = self.device.type == "cuda"
 
-        for step in range(start_step + 1, start_step + steps + 1):
+        for idx, step in enumerate(range(start_step + 1, start_step + steps + 1), start=1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             clean_mel = torch.from_numpy(shard["ref_mel"]).float().to(self.device)
             noisy_mel = clean_mel + torch.randn_like(clean_mel) * 0.25
@@ -233,6 +299,8 @@ class ResumableColabTrainer:
             loss.backward()
             opt.step()
             last_loss = float(loss.item())
+            if log_every > 0 and (idx == 1 or idx % log_every == 0 or idx == steps):
+                print(f"[stage3] step={step} ({idx}/{steps}) loss={last_loss:.4f}", flush=True)
             if step % max(1, self.config.checkpoint_every_steps) == 0:
                 self.save_checkpoint(3, step, self.v2v, opt, {"loss": last_loss})
 
