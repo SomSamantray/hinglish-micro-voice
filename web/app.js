@@ -334,8 +334,21 @@ async function loadStatus() {
   if (data.trained_loaded) {
     lamp.classList.add("trained");
     const gpu = data.training_summary?.gpu_name || "Colab GPU";
+    const s1 = data.training_summary?.stages?.stage1;
+    const s2 = data.training_summary?.stages?.stage2;
+    const s3 = data.training_summary?.stages?.stage3;
+    const ex = data.training_summary?.exports || {};
     $("weightsLabel").textContent = `Colab Trained (${gpu})`;
-    $("footerTrainingInfo").textContent = `Loaded trained Stage 1–3 weights (${gpu})`;
+    const parts = [];
+    if (s1) parts.push(`S1 step ${s1.step} (loss ${Number(s1.loss).toFixed(2)})`);
+    if (s2) parts.push(`S2 loss ${Number(s2.loss).toFixed(2)}`);
+    if (s3) parts.push(`S3 loss ${Number(s3.loss).toFixed(2)}`);
+    const links = [
+      ex.stage1_core ? `<a href="/api/artifacts/stage1_core.hmv" style="color:var(--teal-harmonic)">stage1_core.hmv (${ex.stage1_core.mb} MB)</a>` : "",
+      ex.stage2_cloner ? `<a href="/api/artifacts/stage2_cloner.hmv" style="color:var(--teal-harmonic)">stage2_cloner.hmv (${ex.stage2_cloner.mb} MB)</a>` : "",
+      ex.stage3_v2v ? `<a href="/api/artifacts/stage3_v2v.hmv" style="color:var(--teal-harmonic)">stage3_v2v.hmv (${ex.stage3_v2v.mb} MB)</a>` : "",
+    ].filter(Boolean).join(" · ");
+    $("footerTrainingInfo").innerHTML = `${escapeHtml(gpu)} · ${escapeHtml(parts.join(" | "))}${links ? " · Download: " + links : ""}`;
   } else {
     lamp.classList.remove("trained");
     $("weightsLabel").textContent = "Native C++17 Live Core";

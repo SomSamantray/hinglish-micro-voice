@@ -54,8 +54,8 @@ def _pcm_to_wav_b64(pcm: np.ndarray, sample_rate: int = 24_000) -> str:
     if arr.size == 0:
         arr = np.zeros(240, dtype=np.float32)
     peak = float(np.max(np.abs(arr)))
-    if peak > 0.98:
-        arr = arr / peak * 0.96
+    if peak > 1e-4:
+        arr = arr / peak * 0.88
     i16 = np.clip(arr * 32767.0, -32768, 32767).astype(np.int16)
     buf = io.BytesIO()
     wavfile.write(buf, int(sample_rate), i16)
@@ -214,7 +214,7 @@ class StudioEngineState:
                     wav_parts.append(seg)
                     span_records.append(
                         {
-                            "raw_token": text[sp.char_start : sp.char_end] or sp.word,
+                            "raw_token": sp.word or text[sp.char_start : sp.char_end],
                             "lang": sp.lang,
                             "phonemes": list(sp.phonemes),
                             "char_start": sp.char_start,
@@ -539,6 +539,19 @@ def create_app(weights_dir: Optional[Path] = None) -> Flask:
     @app.get("/api/status")
     def api_status():
         return jsonify(state.status_payload())
+
+    @app.get("/api/artifacts/<path:filename>")
+    def api_download_artifact(filename: str):
+        allowed = {
+            "stage1_core.hmv",
+            "stage2_cloner.hmv",
+            "stage3_v2v.hmv",
+            "training_summary.json",
+            "sample_hinglish_preview.wav",
+        }
+        if filename not in allowed or not (state.weights_dir / filename).exists():
+            return jsonify({"error": "Artifact not found"}), 404
+        return send_from_directory(state.weights_dir, filename, as_attachment=True)
 
     @app.post("/api/reload-weights")
     def api_reload_weights():
