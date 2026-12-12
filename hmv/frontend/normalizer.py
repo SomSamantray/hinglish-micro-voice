@@ -129,7 +129,7 @@ def _expand_date(day_s: str, month_s: str, year_s: str) -> str:
 
 # Tokenization regex matching currency, dates, phones, alphanumeric codes, Devanagari/Latin words, and punctuation.
 _TOKEN_RE = re.compile(
-    r"(?P<currency>(?:₹|Rs\.?\s?|INR\s?)\d[\d,]*(?:\.\d+)?(?:\s?(?:lakh|lakhs|crore|crores|cr|k))?)"
+    r"(?P<currency>(?:₹|Rs\.?\s?|INR\s?)\d[\d,]*(?:\.\d+)?(?:\s?(?:lakh|lakhs|crore|crores|cr|k)\b)?)"
     r"|(?P<phone>\+91[\s-]?\d{5}[\s-]?\d{5})"
     r"|(?P<date>\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b)"
     r"|(?P<mixed_acronym>\bV2V\b)"

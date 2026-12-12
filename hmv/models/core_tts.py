@@ -15,6 +15,10 @@ from hmv.frontend.g2p import PHONEME_VOCAB
 from hmv.models.hiftnets import CausalConvNeXtBlock, HarmonicISTFTVocoder
 
 
+MEL_MEAN = -4.5
+MEL_STD = 3.5
+
+
 @dataclass
 class CoreTTSConfig:
     vocab_size: int = len(PHONEME_VOCAB)
@@ -101,16 +105,24 @@ class OneStepMeanFlowHead(nn.Module):
         self,
         content_frames: torch.Tensor,
         vdna_vec: torch.Tensor,
-        noise_scale: float = 0.25,
+        noise_scale: float = 0.15,
+        steps: int = 4,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single forward-pass 1-NFE generation from z0 over [r=0, t=1]."""
+        """Fast 1-to-4 step Rectified-Flow / MeanFlow Euler sampling from z0 over [0, 1]."""
         bsz, frames, _ = content_frames.shape
-        z0 = torch.randn(bsz, frames, self.velocity_out.out_features, device=content_frames.device) * noise_scale
-        r = torch.zeros(bsz, device=content_frames.device)
-        t = torch.ones(bsz, device=content_frames.device)
-        avg_vel, f0_hz, energy = self.predict_velocity(z0, content_frames, vdna_vec, r, t)
-        latents = z0 + avg_vel
-        return latents, f0_hz, energy
+        device = content_frames.device
+        z = torch.randn(bsz, frames, self.velocity_out.out_features, device=device) * noise_scale
+        n_steps = max(1, int(steps))
+        dt = 1.0 / float(n_steps)
+        f0_hz = None
+        energy = None
+        for i in range(n_steps):
+            r = torch.full((bsz,), float(i) * dt, device=device)
+            t = torch.ones((bsz,), device=device)
+            vel, f0_hz, energy = self.predict_velocity(z, content_frames, vdna_vec, r, t)
+            z = z + vel * dt
+        assert f0_hz is not None and energy is not None
+        return z, f0_hz, energy
 
 
 class CoreLiveReflexTTS(nn.Module):
@@ -142,19 +154,26 @@ class CoreLiveReflexTTS(nn.Module):
             sample_rate=c.sample_rate,
         )
 
-    def encode_phonemes(
+    def encode_phonemes_with_log_dur(
         self, phoneme_ids: torch.Tensor, vdna_vec: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Encode phoneme IDs via weight-shared ALBERT layers and predict frame durations."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode phoneme IDs via weight-shared ALBERT layers and return raw log-durations + frame counts."""
         h = self.phoneme_emb(phoneme_ids)
         for step in range(self.config.albert_virtual_passes):
             layer = self.albert_layers[step % self.config.albert_physical_layers]
             h = layer(h)
         prosody_vec = vdna_vec[:, VDNA_DIM_TIMBRE + VDNA_DIM_FORMANT :]
         p_exp = prosody_vec.unsqueeze(1).expand(-1, h.shape[1], -1)
-        log_dur = self.duration_head(torch.cat([h, p_exp], dim=-1)).squeeze(-1)
-        frames_per_phone = torch.clamp(torch.round(F.softplus(log_dur) + 2.0), min=2.0, max=16.0).long()
-        return self.content_bottleneck(h), frames_per_phone
+        log_dur = F.softplus(self.duration_head(torch.cat([h, p_exp], dim=-1)).squeeze(-1))
+        frames_per_phone = torch.clamp(torch.round(torch.expm1(log_dur)), min=2.0, max=24.0).long()
+        return self.content_bottleneck(h), frames_per_phone, log_dur
+
+    def encode_phonemes(
+        self, phoneme_ids: torch.Tensor, vdna_vec: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode phoneme IDs via weight-shared ALBERT layers and predict frame durations."""
+        enc, frames_per_phone, _ = self.encode_phonemes_with_log_dur(phoneme_ids, vdna_vec)
+        return enc, frames_per_phone
 
     def synthesize_from_content_frames(
         self,
@@ -162,11 +181,12 @@ class CoreLiveReflexTTS(nn.Module):
         vdna_vec: torch.Tensor,
         f0_override: Optional[torch.Tensor] = None,
         energy_override: Optional[torch.Tensor] = None,
-        noise_scale: float = 0.25,
+        noise_scale: float = 0.15,
+        flow_steps: int = 4,
     ) -> Dict[str, torch.Tensor]:
         """Shared decoder path consumed by both Stage 1 TTS and Stage 3 Live V2V."""
         latents, f0_hz, energy = self.meanflow.sample_one_step(
-            content_frames, vdna_vec, noise_scale=noise_scale
+            content_frames, vdna_vec, noise_scale=noise_scale, steps=flow_steps
         )
         if f0_override is not None:
             f0_hz = f0_override
@@ -186,9 +206,10 @@ class CoreLiveReflexTTS(nn.Module):
         self,
         phoneme_ids: torch.Tensor,
         vdna_vec: torch.Tensor,
-        noise_scale: float = 0.25,
+        noise_scale: float = 0.15,
+        flow_steps: int = 4,
     ) -> Dict[str, torch.Tensor]:
-        """End-to-end 1-NFE Hinglish TTS synthesis."""
+        """End-to-end Hinglish TTS synthesis."""
         enc, durations = self.encode_phonemes(phoneme_ids, vdna_vec)
         # Expand phoneme-level hidden states to frame-rate content sequence (batch item loop for ragged lengths)
         expanded = []
@@ -199,7 +220,9 @@ class CoreLiveReflexTTS(nn.Module):
                 rep = F.pad(rep, (0, 0, 0, max_frames - rep.shape[0]))
             expanded.append(rep)
         content_frames = torch.stack(expanded, dim=0)
-        out = self.synthesize_from_content_frames(content_frames, vdna_vec, noise_scale=noise_scale)
+        out = self.synthesize_from_content_frames(
+            content_frames, vdna_vec, noise_scale=noise_scale, flow_steps=flow_steps
+        )
         out["durations"] = durations
         return out
 

@@ -16,6 +16,10 @@ def test_mixed_hinglish_indian_currency_and_source_spans() -> None:
     for t in rupee_tokens:
         assert raw[t.char_start : t.char_end] == "₹1,50,000"
 
+    norm_upi, _ = normalize_indic_text("Namaste ji, Rs. 450 ka UPI payment confirm ho gaya.")
+    assert "four hundred fifty rupees ka" in norm_upi
+    assert "thousand" not in norm_upi
+
     g2p = MixlingualG2P()
     spans = g2p.convert(raw)
     approve_span = next(s for s in spans if s.word == "approve-karo")
@@ -25,6 +29,10 @@ def test_mixed_hinglish_indian_currency_and_source_spans() -> None:
 
 
 def test_devanagari_homographs_dates_and_otps() -> None:
+    norm_upi, _ = normalize_indic_text("Namaste ji, Rs. 450 ka UPI payment confirm ho gaya.")
+    assert "four hundred fifty rupees ka" in norm_upi
+    assert "thousand" not in norm_upi
+
     g2p = MixlingualG2P()
 
     # Devanagari mixed with English word without language tags
@@ -84,6 +92,10 @@ def test_streaming_micro_span_holds_currency_and_homographs() -> None:
 
 
 def test_frontend_packed_assets_and_builtin_vdna_sizes() -> None:
+    norm_upi, _ = normalize_indic_text("Namaste ji, Rs. 450 ka UPI payment confirm ho gaya.")
+    assert "four hundred fifty rupees ka" in norm_upi
+    assert "thousand" not in norm_upi
+
     g2p = MixlingualG2P()
     blob = g2p.pack_assets()
     assert len(blob) <= MAX_FRONTEND_BYTES

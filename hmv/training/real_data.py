@@ -10,6 +10,7 @@ from scipy import signal
 
 from hmv.formats import VDNA_DIM_FORMANT, VDNA_DIM_PROSODY, VDNA_DIM_TIMBRE, VDNA_TOTAL_DIM
 from hmv.frontend.g2p import MixlingualG2P
+from hmv.models.core_tts import MEL_MEAN, MEL_STD
 from hmv.training.datasets import ShardStore
 
 SAMPLE_RATE = 24_000
@@ -75,7 +76,7 @@ def extract_acoustic_features(wav_24k: np.ndarray) -> Dict[str, np.ndarray]:
     # Scale to match PyTorch unnormalized STFT magnitude convention
     mag = mag * (N_FFT / 2.0)
     mel = np.matmul(_MEL_FB, mag)
-    log_mel = np.log(np.maximum(mel, 1e-5)).astype(np.float32)  # (80, T)
+    log_mel = ((np.log(np.maximum(mel, 1e-5)) - MEL_MEAN) / MEL_STD).astype(np.float32)  # (80, T) normalized
 
     t_frames = mag.shape[1]
     energy = np.sqrt(np.mean(mag * mag, axis=0) + 1e-8).astype(np.float32)

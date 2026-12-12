@@ -62,8 +62,8 @@ class HarmonicISTFTVocoder(nn.Module):
         self.harmonic_source_proj = nn.Linear(n_harmonics + 2, channels)
         self.blocks = nn.ModuleList([CausalConvNeXtBlock(channels) for _ in range(num_blocks)])
         self.out_norm = nn.LayerNorm(channels)
-        # Sensitive final STFT magnitude + phase projection kept in FP16 by the packer.
-        self.final_stft_proj = nn.Linear(channels, self.n_bins * 2)
+        # Sensitive final STFT (log_mag, phase_cos, phase_sin) kept in FP16 by the packer.
+        self.final_stft_proj = nn.Linear(channels, self.n_bins * 3)
         self.register_buffer("hann_window", torch.hann_window(n_fft), persistent=False)
 
     def _build_harmonic_excitation(
@@ -113,12 +113,14 @@ class HarmonicISTFTVocoder(nn.Module):
             h = blk(h)
 
         h = self.out_norm(h.transpose(1, 2))
-        stft_raw = self.final_stft_proj(h)  # (B, T, n_bins * 2)
-        log_mag, phase_raw = stft_raw.chunk(2, dim=-1)
-        # Cast to float32 before polar/istft: PyTorch complex iSTFT does not support bfloat16 on L4/A100.
-        mag = torch.exp(log_mag.float().clamp(min=-8.0, max=3.0)).transpose(1, 2)
-        phase = (math.pi * torch.tanh(phase_raw.float())).transpose(1, 2)
-        spec = torch.polar(mag, phase)
+        stft_raw = self.final_stft_proj(h).float()  # (B, T, n_bins * 3)
+        log_mag, phase_x, phase_y = stft_raw.chunk(3, dim=-1)
+        # Vocos-style exact unit-circle complex iSTFT parameterization (no +/-pi wrap discontinuity).
+        mag = torch.exp(log_mag.clamp(min=-11.5, max=4.5)).transpose(1, 2)
+        px = phase_x.transpose(1, 2)
+        py = phase_y.transpose(1, 2)
+        norm = torch.sqrt(px * px + py * py + 1e-6)
+        spec = torch.complex(mag * (px / norm), mag * (py / norm))
         orig_frames = acoustic_latents.shape[1]
         # Ensure at least 3 STFT frames so center=True torch.istft never emits short-signal warnings.
         if spec.shape[-1] < 3:
@@ -136,5 +138,5 @@ class HarmonicISTFTVocoder(nn.Module):
             wav = wav[:, :target_len]
         else:
             wav = F.pad(wav, (0, target_len - wav.shape[-1]))
-        wav = torch.tanh(wav)
+        wav = torch.clamp(wav, -1.0, 1.0)
         return wav, mag

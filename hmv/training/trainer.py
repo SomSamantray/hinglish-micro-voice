@@ -12,6 +12,8 @@ import torch.nn.functional as F
 
 from hmv.formats import ModuleKind, make_builtin_personas
 from hmv.models import CoreLiveReflexTTS
+from hmv.models.aligner import MonotonicAligner
+from hmv.models.discriminators import VocoderDiscriminatorSuite, discriminator_loss, generator_adv_and_fm_loss
 from hmv.models.live_v2v import CausalLiveV2VHead
 from hmv.models.voice_dna import SlimVoiceDNACloner
 from hmv.quant import pack_module_to_hmv
@@ -77,6 +79,10 @@ class ResumableColabTrainer:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self.core = CoreLiveReflexTTS().to(self.device)
+        self.aligner = MonotonicAligner(
+            d_model=self.core.config.d_model, n_mels=self.core.config.latent_dim
+        ).to(self.device)
+        self.disc = VocoderDiscriminatorSuite().to(self.device)
         self.cloner = SlimVoiceDNACloner().to(self.device)
         self.v2v = CausalLiveV2VHead().to(self.device)
 
@@ -122,9 +128,16 @@ class ResumableColabTrainer:
             p.requires_grad = False
 
     def train_stage1(self, steps: int = 2, log_every: int = 0) -> Dict[str, float]:
-        """Stage 1: Multi-speaker Voice-DNA manifold + 1-Step MeanFlow + HiFTNet core training."""
+        """Stage 1: Multi-speaker Voice-DNA manifold + MAS Aligner + Flow Matching + HiFTNet GAN."""
         self.core.train()
-        opt = torch.optim.AdamW(self.core.parameters(), lr=self.config.lr, weight_decay=1e-2)
+        self.aligner.train()
+        self.disc.train()
+        opt = torch.optim.AdamW(
+            list(self.core.parameters()) + list(self.aligner.parameters()),
+            lr=self.config.lr,
+            weight_decay=1e-2,
+        )
+        opt_d = torch.optim.AdamW(self.disc.parameters(), lr=self.config.lr * 0.5, betas=(0.8, 0.99))
         start_step = self.load_checkpoint(1, self.core, opt)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt,
@@ -152,34 +165,42 @@ class ResumableColabTrainer:
                 frame_lens = torch.full((bsz,), t_frames, device=self.device, dtype=torch.long)
                 frame_mask = torch.ones((bsz, t_frames), device=self.device)
 
-            with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
-                enc, pred_dur = self.core.encode_phonemes(phonemes, vdna)
-                # Align each item's valid phoneme sequence cleanly to its valid frame span
-                if "phoneme_lens" in shard:
-                    ph_lens = torch.from_numpy(shard["phoneme_lens"]).long().to(self.device)
-                    aligned = []
-                    for b in range(bsz):
-                        plen = max(1, int(ph_lens[b].item()))
-                        flen = max(3, int(frame_lens[b].item()))
-                        seg = F.interpolate(
-                            enc[b : b + 1, :plen, :].transpose(1, 2), size=flen, mode="nearest"
-                        ).transpose(1, 2)
-                        if flen < t_frames:
-                            seg = F.pad(seg, (0, 0, 0, t_frames - flen))
-                        aligned.append(seg[0])
-                    content = torch.stack(aligned, dim=0)
-                else:
-                    ph_lens = torch.full((bsz,), phonemes.shape[1], device=self.device, dtype=torch.long)
-                    content = F.interpolate(enc.transpose(1, 2), size=t_frames, mode="nearest").transpose(1, 2)
+            ph_lens = (
+                torch.from_numpy(shard["phoneme_lens"]).long().to(self.device)
+                if "phoneme_lens" in shard
+                else torch.full((bsz,), phonemes.shape[1], device=self.device, dtype=torch.long)
+            )
+            ph_mask = (torch.arange(phonemes.shape[1], device=self.device).unsqueeze(0) < ph_lens.unsqueeze(1)).float()
 
-                z0 = torch.randn_like(target_latents) * 0.25
-                r = torch.zeros(bsz, device=self.device)
-                t = torch.ones(bsz, device=self.device)
-                pred_vel, pred_f0, pred_en = self.core.meanflow.predict_velocity(z0, content, vdna, r, t)
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.config.amp_dtype, enabled=use_amp):
+                enc, _, pred_log_dur = self.core.encode_phonemes_with_log_dur(phonemes, vdna)
+                align_loss, mas_durs, soft_content = self.aligner(enc, target_latents, ph_lens, frame_lens)
+
+                # Hard MAS-aligned content frames (falls back cleanly to soft_content if degenerate)
+                hard_aligned = []
+                for b in range(bsz):
+                    l_b = max(1, int(ph_lens[b].item()))
+                    d_b = mas_durs[b, :l_b]
+                    if int(d_b.sum().item()) > 0:
+                        rep = torch.repeat_interleave(enc[b, :l_b], d_b, dim=0)
+                        if rep.shape[0] < t_frames:
+                            rep = F.pad(rep, (0, 0, 0, t_frames - rep.shape[0]))
+                        else:
+                            rep = rep[:t_frames]
+                        hard_aligned.append(rep)
+                    else:
+                        hard_aligned.append(soft_content[b])
+                content = torch.stack(hard_aligned, dim=0)
+
+                # Rectified Flow Matching over t ~ U(0, 1)
+                z0 = torch.randn_like(target_latents) * 0.15
+                t_sample = torch.rand(bsz, device=self.device)
+                t_view = t_sample.view(bsz, 1, 1)
+                z_t = (1.0 - t_view) * z0 + t_view * target_latents
+                pred_vel, pred_f0, pred_en = self.core.meanflow.predict_velocity(
+                    z_t, content, vdna, t_sample, torch.ones_like(t_sample)
+                )
                 target_vel = target_latents - z0
-                pred_latents = z0 + pred_vel
-                formant_vec = vdna[:, 128:192]
-                pred_wav, pred_mag = self.core.vocoder(pred_latents, pred_f0, pred_en, formant_vec)
 
                 target_f0 = (
                     torch.from_numpy(shard["target_f0"]).float().to(self.device)
@@ -191,48 +212,68 @@ class ResumableColabTrainer:
                     if "target_energy" in shard
                     else torch.full_like(pred_en, 0.30)
                 )
-                dur_targets = torch.clamp(frame_lens.float() / ph_lens.float().clamp(min=1.0), min=2.0, max=16.0)
-                target_dur = dur_targets.unsqueeze(1).expand_as(pred_dur).float()
+
+                # Ground-truth mel teacher-forcing on vocoder for crisp phase/magnitude reconstruction
+                formant_vec = vdna[:, 128:192]
+                pred_wav, pred_mag = self.core.vocoder(target_latents, target_f0, target_en, formant_vec)
 
                 mask_sum = frame_mask.sum().clamp(min=1.0)
                 vel_loss = (((pred_vel - target_vel) ** 2).mean(dim=-1) * frame_mask).sum() / mask_sum
                 f0_loss = ((((pred_f0 - target_f0) / 200.0) ** 2) * frame_mask).sum() / mask_sum
                 en_loss = (((pred_en - target_en) ** 2) * frame_mask).sum() / mask_sum
-                dur_loss = F.mse_loss(pred_dur.float(), target_dur)
+                target_log_dur = torch.log1p(mas_durs.float().clamp(min=1.0))
+                dur_loss = (((pred_log_dur - target_log_dur) ** 2) * ph_mask).sum() / ph_mask.sum().clamp(min=1.0)
 
                 if "target_mag" in shard:
                     target_mag = torch.from_numpy(shard["target_mag"]).float().to(self.device)
                     m3 = frame_mask.unsqueeze(1)
-                    mag_l1 = (torch.abs(torch.log(pred_mag + 1e-4) - torch.log(target_mag + 1e-4)) * m3).sum() / (
+                    voc_loss = (torch.abs(torch.log(pred_mag + 1e-4) - torch.log(target_mag + 1e-4)) * m3).sum() / (
                         m3.sum() * pred_mag.shape[1] + 1e-5
                     )
-                    voc_loss = mag_l1
                 else:
                     voc_loss = 0.05 * pred_mag.mean()
 
+                adv_loss = pred_wav.new_tensor(0.0)
                 if "target_wav" in shard:
                     target_wav = torch.from_numpy(shard["target_wav"]).float().to(self.device)
-                    wav_mask = frame_mask.repeat_interleave(self.core.config.hop_length, dim=1)[:, : pred_wav.shape[-1]]
-                    stft_loss = _multi_res_stft_loss(pred_wav * wav_mask, target_wav[:, : pred_wav.shape[-1]] * wav_mask)
-                    voc_loss = voc_loss + stft_loss
+                    min_w = min(pred_wav.shape[-1], target_wav.shape[-1])
+                    wav_mask = frame_mask.repeat_interleave(self.core.config.hop_length, dim=1)[:, :min_w]
+                    pw = pred_wav[:, :min_w] * wav_mask
+                    tw = target_wav[:, :min_w] * wav_mask
+                    voc_loss = voc_loss + _multi_res_stft_loss(pw, tw)
+
+                    if step > 50:
+                        opt_d.zero_grad(set_to_none=True)
+                        r_o, f_o, _, _ = self.disc(tw, pw.detach())
+                        d_loss = discriminator_loss(r_o, f_o)
+                        d_loss.backward()
+                        opt_d.step()
+
+                        _, f_o_g, r_fm, f_fm = self.disc(tw, pw)
+                        g_adv, g_fm = generator_adv_and_fm_loss(f_o_g, r_fm, f_fm)
+                        adv_loss = 0.5 * g_adv + 2.0 * g_fm
 
                 loss = (
                     vel_loss
+                    + 0.50 * align_loss
+                    + 0.25 * dur_loss
                     + 0.10 * f0_loss
                     + 0.20 * en_loss
-                    + 0.02 * dur_loss
-                    + 0.75 * voc_loss
+                    + 1.00 * voc_loss
+                    + adv_loss
                 ) / float(max(1, self.config.grad_accum_steps))
 
             loss.backward()
             if idx % max(1, self.config.grad_accum_steps) == 0 or idx == steps:
-                torch.nn.utils.clip_grad_norm_(self.core.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(
+                    list(self.core.parameters()) + list(self.aligner.parameters()), 1.0
+                )
                 opt.step()
                 scheduler.step()
                 opt.zero_grad(set_to_none=True)
             last_loss = float(loss.item() * max(1, self.config.grad_accum_steps))
             if log_every > 0 and (idx == 1 or idx % log_every == 0 or idx == steps):
-                print(f"[stage1] step={step} ({idx}/{steps}) loss={last_loss:.4f}", flush=True)
+                print(f"[stage1] step={step} ({idx}/{steps}) loss={last_loss:.4f} align={float(align_loss.item()):.3f}", flush=True)
             if step % max(1, self.config.checkpoint_every_steps) == 0:
                 self.save_checkpoint(1, step, self.core, opt, {"loss": last_loss})
 

@@ -20,7 +20,7 @@ from hmv.formats import (
     VoiceDNA,
     make_builtin_personas,
 )
-from hmv.frontend import MixlingualG2P, StreamingMicroSpanBuffer
+from hmv.frontend import MixlingualG2P
 from hmv.models import CoreLiveReflexTTS
 from hmv.models.live_v2v import CausalLiveV2VHead
 from hmv.models.voice_dna import SlimVoiceDNACloner
@@ -171,6 +171,16 @@ class StudioEngineState:
             except Exception:
                 self.training_summary = {}
 
+        # Load real trained speaker Voice-DNA cartridges when exported from Colab
+        personas_dir = self.weights_dir / "personas"
+        if personas_dir.exists():
+            for p_file in sorted(personas_dir.glob("*.vdna")):
+                try:
+                    loaded_v = VoiceDNA.from_bytes(p_file.read_bytes())
+                    self.cartridges[loaded_v.name] = loaded_v
+                except Exception:
+                    pass
+
         self.trained_loaded = "stage1_core.pt" in loaded_parts
         return {
             "trained_loaded": self.trained_loaded,
@@ -187,46 +197,53 @@ class StudioEngineState:
         return self.cartridges[key]
 
     def _synthesize_neural(self, text: str, vdna: VoiceDNA) -> Tuple[np.ndarray, List[Dict[str, object]], float]:
-        streamer = StreamingMicroSpanBuffer(g2p=self.g2p, lookahead_words=1)
-        chunks = streamer.push(text)
-        chunks.extend(streamer.flush())
+        """Coherent sentence-level neural synthesis preserving prosody + exact word sample spans."""
+        g2p_spans = self.g2p.convert(text)
+        if not g2p_spans:
+            return np.zeros(240, dtype=np.float32), [], 0.0
+
+        all_ids: List[int] = []
+        span_phone_ranges: List[Tuple[int, int]] = []
+        for sp in g2p_spans:
+            s_idx = len(all_ids)
+            all_ids.extend(sp.phoneme_ids)
+            span_phone_ranges.append((s_idx, len(all_ids)))
 
         vdna_t = torch.from_numpy(vdna.as_vector()).unsqueeze(0)
-        wav_parts: List[np.ndarray] = []
-        span_records: List[Dict[str, object]] = []
-        cursor = 0
-        first_ms: Optional[float] = None
+        ids_t = torch.tensor([all_ids], dtype=torch.long)
 
+        t0 = time.perf_counter()
         with torch.no_grad():
-            for micro in chunks:
-                for sp in micro.spans:
-                    t0 = time.perf_counter()
-                    ids = torch.tensor([sp.phoneme_ids], dtype=torch.long)
-                    out = self.core_neural(ids, vdna_t, noise_scale=0.18)
-                    seg = out["waveform"][0].cpu().numpy().astype(np.float32)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    if first_ms is None:
-                        first_ms = elapsed_ms
-                    if vdna.watermark_required and vdna.watermark_key:
-                        seg = embed_watermark(seg, vdna.watermark_key, sample_rate=24_000)
-                    start_s = cursor
-                    cursor += int(seg.size)
-                    wav_parts.append(seg)
-                    span_records.append(
-                        {
-                            "raw_token": sp.word or text[sp.char_start : sp.char_end],
-                            "lang": sp.lang,
-                            "phonemes": list(sp.phonemes),
-                            "char_start": sp.char_start,
-                            "char_end": sp.char_end,
-                            "sample_start": start_s,
-                            "sample_end": cursor,
-                            "ttfa_ms": round(elapsed_ms, 3),
-                        }
-                    )
+            out = self.core_neural(ids_t, vdna_t, noise_scale=0.10, flow_steps=4)
+        total_ms = (time.perf_counter() - t0) * 1000.0
 
-        pcm = np.concatenate(wav_parts) if wav_parts else np.zeros(240, dtype=np.float32)
-        return pcm, span_records, float(first_ms or 0.0)
+        pcm = out["waveform"][0].cpu().numpy().astype(np.float32)
+        durations = out["durations"][0].cpu().numpy()
+        hop = int(self.core_neural.config.hop_length)
+
+        if vdna.watermark_required and vdna.watermark_key:
+            pcm = embed_watermark(pcm, vdna.watermark_key, sample_rate=24_000)
+
+        span_records: List[Dict[str, object]] = []
+        frame_cursor = 0
+        for sp, (p_start, p_end) in zip(g2p_spans, span_phone_ranges):
+            n_frames = int(np.sum(durations[p_start:p_end]))
+            s_start = frame_cursor * hop
+            frame_cursor += n_frames
+            s_end = min(int(pcm.size), frame_cursor * hop)
+            span_records.append(
+                {
+                    "raw_token": sp.word or text[sp.char_start : sp.char_end],
+                    "lang": sp.lang,
+                    "phonemes": list(sp.phonemes),
+                    "char_start": sp.char_start,
+                    "char_end": sp.char_end,
+                    "sample_start": s_start,
+                    "sample_end": max(s_start + hop, s_end),
+                    "ttfa_ms": round(total_ms / max(1, len(g2p_spans)), 3),
+                }
+            )
+        return pcm, span_records, float(total_ms)
 
     def _synthesize_native(self, text: str, vdna: VoiceDNA) -> Tuple[np.ndarray, List[Dict[str, object]], float]:
         self.native.reset_stream()
