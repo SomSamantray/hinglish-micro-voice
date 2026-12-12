@@ -263,8 +263,8 @@ def stream_hf_indic_utterances(
     from datasets import load_dataset  # type: ignore
 
     sources: List[Tuple[str, str, int]] = [
-        ("google/fleurs", "en_in", 0),
         ("google/fleurs", "hi_in", 1),
+        ("google/fleurs", "en_us", 0),
     ]
     if hf_token:
         sources.insert(0, ("ai4bharat/Rasa", "hi", 1))

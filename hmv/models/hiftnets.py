@@ -115,8 +115,9 @@ class HarmonicISTFTVocoder(nn.Module):
         h = self.out_norm(h.transpose(1, 2))
         stft_raw = self.final_stft_proj(h)  # (B, T, n_bins * 2)
         log_mag, phase_raw = stft_raw.chunk(2, dim=-1)
-        mag = torch.exp(log_mag.clamp(min=-8.0, max=3.0)).transpose(1, 2)
-        phase = math.pi * torch.tanh(phase_raw).transpose(1, 2)
+        # Cast to float32 before polar/istft: PyTorch complex iSTFT does not support bfloat16 on L4/A100.
+        mag = torch.exp(log_mag.float().clamp(min=-8.0, max=3.0)).transpose(1, 2)
+        phase = (math.pi * torch.tanh(phase_raw.float())).transpose(1, 2)
         spec = torch.polar(mag, phase)
         orig_frames = acoustic_latents.shape[1]
         # Ensure at least 3 STFT frames so center=True torch.istft never emits short-signal warnings.
@@ -128,7 +129,7 @@ class HarmonicISTFTVocoder(nn.Module):
             n_fft=self.n_fft,
             hop_length=self.hop_length,
             win_length=self.n_fft,
-            window=self.hann_window.to(spec.device),
+            window=self.hann_window.to(device=spec.device, dtype=torch.float32),
             center=True,
         )
         if wav.shape[-1] >= target_len:

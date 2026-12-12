@@ -79,8 +79,9 @@ def main() -> None:
     trainer = ResumableColabTrainer(cfg)
 
     t_data = time.perf_counter()
-    if len(trainer.shards.list_shards()) < 16:
-        print(f"Streaming up to {samples_per_lang}/lang real Indian English + Hindi utterances from HF...", flush=True)
+    # Ensure both Hindi and English shards are packed (32 shards = 1 language, 64 = both)
+    if len(trainer.shards.list_shards()) < 48:
+        print(f"Streaming up to {samples_per_lang}/lang real Hindi + English utterances from HF...", flush=True)
         written = pack_utterances_to_shards(
             trainer.shards,
             stream_hf_indic_utterances(max_samples_per_lang=samples_per_lang, hf_token=os.environ.get("HF_TOKEN") or None),
@@ -89,7 +90,7 @@ def main() -> None:
             max_frames=240,
             max_shards=64,
         )
-        print(f"Packed {len(written)} real speech shards in {time.perf_counter() - t_data:.1f}s.", flush=True)
+        print(f"Packed {len(written)} new real speech shards (total={len(trainer.shards.list_shards())}) in {time.perf_counter() - t_data:.1f}s.", flush=True)
     else:
         print(f"Reusing {len(trainer.shards.list_shards())} cached shards.", flush=True)
 
