@@ -190,7 +190,27 @@ def build_100h_corpus(target_hours: float, hf_token: Optional[str]) -> Tuple[Lis
     total_utts = 0
     chunk_idx = 0
     bucket: List[Dict[str, object]] = []
-    chunk_paths: List[Path] = []
+    chunk_paths: List[Path] = sorted(DATA_DIR.glob("chunk_*.pt"))
+    seen_sources: Dict[str, float] = {}
+    if chunk_paths:
+        for cp in chunk_paths:
+            try:
+                items = torch.load(cp, weights_only=False)
+                for it in items:
+                    d = float(it.get("dur_sec", 0.0))
+                    total_sec += d
+                    total_utts += 1
+                    repo_key = str(it.get("speaker_id", "")).split(":", 1)[0]
+                    seen_sources[repo_key] = seen_sources.get(repo_key, 0.0) + d
+            except Exception:
+                continue
+        chunk_idx = len(chunk_paths)
+        print(
+            f"[corpus] Resuming from {len(chunk_paths)} existing chunks: {total_sec/3600.0:.2f}h ({total_utts} utts) | "
+            f"per-source hrs: { {k: round(v/3600.0, 2) for k, v in seen_sources.items()} }",
+            flush=True,
+        )
+
     target_sec = target_hours * 3600.0
     t0 = time.perf_counter()
 
@@ -207,7 +227,13 @@ def build_100h_corpus(target_hours: float, hf_token: Optional[str]) -> Tuple[Lis
     for repo, cfg, split, accent, share_hours in sources:
         if total_sec >= target_sec:
             break
-        share_cap = min(share_hours * 3600.0, target_sec - total_sec)
+        already_sec = seen_sources.get(repo, 0.0)
+        if already_sec >= share_hours * 3600.0 * 0.58:
+            print(f"[corpus] already have {already_sec/3600.0:.2f}h from {repo}; moving to next source.", flush=True)
+            continue
+        share_cap = min(max(0.0, share_hours * 3600.0 - already_sec), target_sec - total_sec)
+        if share_cap < 60.0:
+            continue
         src_sec = 0.0
         try:
             ds = load_dataset(repo, cfg, split=split, streaming=True, token=hf_token)
