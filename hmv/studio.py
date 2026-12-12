@@ -214,7 +214,7 @@ class StudioEngineState:
 
         t0 = time.perf_counter()
         with torch.no_grad():
-            out = self.core_neural(ids_t, vdna_t, noise_scale=0.10, flow_steps=4)
+            out = self.core_neural(ids_t, vdna_t, noise_scale=0.0, flow_steps=1)
         total_ms = (time.perf_counter() - t0) * 1000.0
 
         pcm = out["waveform"][0].cpu().numpy().astype(np.float32)

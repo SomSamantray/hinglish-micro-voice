@@ -34,8 +34,17 @@ class CoreTTSConfig:
     hop_length: int = 240  # 10 ms frame step at 24 kHz
 
 
+def _sinusoidal_pos_encoding(seq_len: int, d_model: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(1)
+    div = torch.exp(torch.arange(0, d_model, 2, device=device, dtype=torch.float32) * (-math.log(10000.0) / d_model))
+    pe = torch.zeros(seq_len, d_model, device=device, dtype=torch.float32)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div)
+    return pe.unsqueeze(0).to(dtype)
+
+
 class CausalSharedALBERTLayer(nn.Module):
-    """Weight-shared causal transformer block for compact long-context prosody encoding."""
+    """Weight-shared transformer block with local lookahead window for crisp syllable prosody."""
 
     def __init__(self, d_model: int, n_heads: int, ffn_mult: int = 4) -> None:
         super().__init__()
@@ -50,32 +59,74 @@ class CausalSharedALBERTLayer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         seq_len = x.shape[1]
-        causal_mask = torch.triu(
-            torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool), diagonal=1
+        # Allow 4-phoneme streaming lookahead (~1 word) so coarticulation & Hindi schwa timing work naturally.
+        lookahead_mask = torch.triu(
+            torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool), diagonal=5
         )
         h = self.norm1(x)
-        attn_out, _ = self.attn(h, h, h, attn_mask=causal_mask, need_weights=False)
+        attn_out, _ = self.attn(h, h, h, attn_mask=lookahead_mask, need_weights=False)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x))
         return x
 
 
 class OneStepMeanFlowHead(nn.Module):
-    """Single-step average-velocity flow matching (1-NFE MeanFlow) acoustic predictor.
+    """Single-pass (1-NFE) variance-adapted acoustic mel generator.
 
-    Maps Gaussian prior noise z0 + text/audio content conditioning + Voice-DNA style
-    into expressive frame-rate acoustic latents, F0, and energy in one forward pass.
+    Predicts F0 and energy strictly from phoneme content + Voice-DNA (zero target leakage),
+    adds pitch/energy embeddings back into the frame stream, and decodes normalized 80-bin
+    log-mel spectrograms in a single deterministic pass.
     """
 
     def __init__(self, d_model: int, latent_dim: int, num_blocks: int = 4) -> None:
         super().__init__()
         self.cond_in = nn.Linear(d_model + latent_dim + 2, d_model)
         self.style_adaln = nn.Linear(VDNA_TOTAL_DIM, d_model * 2)
-        self.blocks = nn.ModuleList([CausalConvNeXtBlock(d_model, kernel_size=5, mult=3) for _ in range(num_blocks)])
+        # Dedicated variance predictors running purely on phoneme content + speaker style
+        self.f0_net = nn.Sequential(
+            CausalConvNeXtBlock(d_model, kernel_size=5, mult=2),
+            nn.Conv1d(d_model, 1, kernel_size=1),
+        )
+        self.energy_net = nn.Sequential(
+            CausalConvNeXtBlock(d_model, kernel_size=5, mult=2),
+            nn.Conv1d(d_model, 1, kernel_size=1),
+        )
+        self.f0_emb = nn.Linear(1, d_model)
+        self.energy_emb = nn.Linear(1, d_model)
+        self.blocks = nn.ModuleList([CausalConvNeXtBlock(d_model, kernel_size=7, mult=3) for _ in range(num_blocks)])
         self.norm_out = nn.LayerNorm(d_model)
         self.velocity_out = nn.Linear(d_model, latent_dim)
+        # Kept for backward compatibility with older checkpoints
         self.f0_head = nn.Linear(d_model, 1)
         self.energy_head = nn.Linear(d_model, 1)
+
+    def predict_prosody(
+        self, content_frames: torch.Tensor, vdna_vec: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Predict clean frame-rate F0 (Hz) and energy solely from content + speaker style."""
+        gamma_beta = self.style_adaln(vdna_vec).unsqueeze(1)
+        gamma, beta = gamma_beta.chunk(2, dim=-1)
+        styled = content_frames * (1.0 + 0.1 * torch.tanh(gamma)) + 0.1 * beta
+        styled_t = styled.transpose(1, 2)
+        f0_hz = 80.0 + 260.0 * torch.sigmoid(self.f0_net(styled_t).squeeze(1))
+        energy = F.softplus(self.energy_net(styled_t).squeeze(1)) + 0.05
+        return styled, f0_hz, energy
+
+    def decode_mel(
+        self,
+        styled_content: torch.Tensor,
+        f0_hz: torch.Tensor,
+        energy: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-pass deterministic 80-bin normalized log-mel decoding conditioned on F0 & energy."""
+        f0_norm = ((f0_hz - 170.0) / 80.0).unsqueeze(-1)
+        en_norm = energy.unsqueeze(-1)
+        h = styled_content + self.f0_emb(f0_norm) + self.energy_emb(en_norm)
+        h = h.transpose(1, 2)
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.norm_out(h.transpose(1, 2))
+        return self.velocity_out(h)
 
     def predict_velocity(
         self,
@@ -85,44 +136,22 @@ class OneStepMeanFlowHead(nn.Module):
         r: torch.Tensor,
         t: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        bsz, frames, _ = content_frames.shape
-        r_feat = r.view(bsz, 1, 1).expand(bsz, frames, 1)
-        t_feat = t.view(bsz, 1, 1).expand(bsz, frames, 1)
-        h = self.cond_in(torch.cat([content_frames, z_t, r_feat, t_feat], dim=-1))
-        gamma_beta = self.style_adaln(vdna_vec).unsqueeze(1)
-        gamma, beta = gamma_beta.chunk(2, dim=-1)
-        h = h * (1.0 + 0.1 * torch.tanh(gamma)) + 0.1 * beta
-        h = h.transpose(1, 2)
-        for blk in self.blocks:
-            h = blk(h)
-        h = self.norm_out(h.transpose(1, 2))
-        avg_vel = self.velocity_out(h)
-        f0_hz = 80.0 + 260.0 * torch.sigmoid(self.f0_head(h).squeeze(-1))
-        energy = F.softplus(self.energy_head(h).squeeze(-1)) + 0.05
-        return avg_vel, f0_hz, energy
+        """Unified interface returning (predicted_mel_or_vel, f0_hz, energy) with zero target leakage."""
+        styled, f0_hz, energy = self.predict_prosody(content_frames, vdna_vec)
+        mel_pred = self.decode_mel(styled, f0_hz, energy)
+        return mel_pred - z_t, f0_hz, energy
 
     def sample_one_step(
         self,
         content_frames: torch.Tensor,
         vdna_vec: torch.Tensor,
-        noise_scale: float = 0.15,
-        steps: int = 4,
+        noise_scale: float = 0.0,
+        steps: int = 1,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Fast 1-to-4 step Rectified-Flow / MeanFlow Euler sampling from z0 over [0, 1]."""
-        bsz, frames, _ = content_frames.shape
-        device = content_frames.device
-        z = torch.randn(bsz, frames, self.velocity_out.out_features, device=device) * noise_scale
-        n_steps = max(1, int(steps))
-        dt = 1.0 / float(n_steps)
-        f0_hz = None
-        energy = None
-        for i in range(n_steps):
-            r = torch.full((bsz,), float(i) * dt, device=device)
-            t = torch.ones((bsz,), device=device)
-            vel, f0_hz, energy = self.predict_velocity(z, content_frames, vdna_vec, r, t)
-            z = z + vel * dt
-        assert f0_hz is not None and energy is not None
-        return z, f0_hz, energy
+        """Single deterministic 1-NFE forward pass producing sharp normalized log-mel, F0, and energy."""
+        styled, f0_hz, energy = self.predict_prosody(content_frames, vdna_vec)
+        mel_pred = self.decode_mel(styled, f0_hz, energy)
+        return mel_pred, f0_hz, energy
 
 
 class CoreLiveReflexTTS(nn.Module):
@@ -157,8 +186,9 @@ class CoreLiveReflexTTS(nn.Module):
     def encode_phonemes_with_log_dur(
         self, phoneme_ids: torch.Tensor, vdna_vec: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode phoneme IDs via weight-shared ALBERT layers and return raw log-durations + frame counts."""
-        h = self.phoneme_emb(phoneme_ids)
+        """Encode phoneme IDs via weight-shared ALBERT layers with sinusoidal position encoding."""
+        h = self.phoneme_emb(phoneme_ids) * math.sqrt(float(self.config.d_model))
+        h = h + _sinusoidal_pos_encoding(h.shape[1], h.shape[2], h.device, h.dtype)
         for step in range(self.config.albert_virtual_passes):
             layer = self.albert_layers[step % self.config.albert_physical_layers]
             h = layer(h)

@@ -11,11 +11,12 @@ import torch.nn.functional as F
 
 
 class CausalConvNeXtBlock(nn.Module):
-    """Lightweight depthwise-separable causal 1D ConvNeXt block for CPU-friendly vocoding."""
+    """Lightweight depthwise-separable 1D ConvNeXt block with bounded lookahead for crisp phase."""
 
-    def __init__(self, channels: int, kernel_size: int = 7, mult: int = 3) -> None:
+    def __init__(self, channels: int, kernel_size: int = 7, mult: int = 3, lookahead: int = 0) -> None:
         super().__init__()
-        self.pad = kernel_size - 1
+        self.right_pad = max(0, min(lookahead, kernel_size - 1))
+        self.left_pad = (kernel_size - 1) - self.right_pad
         self.dwconv = nn.Conv1d(channels, channels, kernel_size, groups=channels)
         self.norm = nn.LayerNorm(channels)
         self.pwconv1 = nn.Linear(channels, channels * mult)
@@ -23,7 +24,7 @@ class CausalConvNeXtBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = x
-        h = F.pad(x, (self.pad, 0))
+        h = F.pad(x, (self.left_pad, self.right_pad))
         h = self.dwconv(h).transpose(1, 2)
         h = self.norm(h)
         h = self.pwconv2(F.gelu(self.pwconv1(h))).transpose(1, 2)
@@ -60,7 +61,7 @@ class HarmonicISTFTVocoder(nn.Module):
         self.formant_film = nn.Linear(formant_dim, channels * 2)
         # Sensitive source-filter projection kept in FP16 by the mixed-precision packer.
         self.harmonic_source_proj = nn.Linear(n_harmonics + 2, channels)
-        self.blocks = nn.ModuleList([CausalConvNeXtBlock(channels) for _ in range(num_blocks)])
+        self.blocks = nn.ModuleList([CausalConvNeXtBlock(channels, kernel_size=7, mult=3, lookahead=2) for _ in range(num_blocks)])
         self.out_norm = nn.LayerNorm(channels)
         # Sensitive final STFT (log_mag, phase_cos, phase_sin) kept in FP16 by the packer.
         self.final_stft_proj = nn.Linear(channels, self.n_bins * 3)

@@ -22,10 +22,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 REPO_DIR = Path("/content/hinglish-micro-voice")
-WORK_DIR = Path("/content/hmv_100h_run")
-DATA_DIR = WORK_DIR / "corpus_chunks"
-CKPT_DIR = WORK_DIR / "checkpoints"
-EXPORT_DIR = WORK_DIR / "exports"
+DRIVE_WORK = Path("/content/drive/MyDrive/hmv_100h_run")
+LOCAL_WORK = Path("/content/hmv_100h_run")
+# Keep fast 100h chunks on Colab NVMe SSD, persist checkpoints & exports to Google Drive when mounted!
+DATA_DIR = LOCAL_WORK / "corpus_chunks"
+PERSIST_DIR = DRIVE_WORK if Path("/content/drive/MyDrive").exists() else LOCAL_WORK
+CKPT_DIR = PERSIST_DIR / "checkpoints"
+EXPORT_DIR = PERSIST_DIR / "exports"
+WORK_DIR = PERSIST_DIR
 
 SAMPLE_RATE = 24_000
 N_FFT = 512
@@ -376,6 +380,17 @@ def collate_batch(items: List[Dict[str, object]], max_wav_len: int = SAMPLE_RATE
     }
 
 
+def _spectral_metrics(wav: np.ndarray, sr: int = SAMPLE_RATE) -> Tuple[float, float]:
+    from scipy.signal import stft
+
+    f, _, z = stft(wav.astype(np.float32), fs=sr, nperseg=512, noverlap=256)
+    mag = np.abs(z)
+    flatness = float(np.median(np.exp(np.mean(np.log(mag + 1e-10), axis=0)) / np.mean(mag + 1e-10, axis=0)))
+    speech_e = float(np.mean(mag[(f >= 300) & (f <= 3400)]))
+    high_e = float(np.mean(mag[f >= 6000]))
+    return flatness, speech_e / (high_e + 1e-8)
+
+
 def run_whisper_intelligibility_eval(
     core: nn.Module,
     personas: Dict[str, object],
@@ -383,8 +398,10 @@ def run_whisper_intelligibility_eval(
     out_dir: Path,
     tag: str,
     whisper_model=None,
+    gt_probe_wav: Optional[torch.Tensor] = None,
+    feat_ex: Optional[GPUAudioFeatureExtractor] = None,
 ) -> Dict[str, object]:
-    """Generate real Hinglish/English/Hindi test sentences and score intelligibility with Whisper ASR."""
+    """Generate real Hinglish/English/Hindi test sentences + GT-mel vocoder check and score with Whisper ASR."""
     from scipy.io import wavfile
     from hmv.frontend import MixlingualG2P
 
@@ -392,6 +409,36 @@ def run_whisper_intelligibility_eval(
     g2p = MixlingualG2P()
     core.eval()
 
+    results: Dict[str, object] = {}
+
+    # 1. Ground-truth Mel -> Vocoder reconstruction check (isolates vocoder audio quality)
+    if gt_probe_wav is not None and feat_ex is not None:
+        with torch.no_grad():
+            gt_w = gt_probe_wav.unsqueeze(0).to(device)
+            nm, _, en, f0 = feat_ex.wav_to_features(gt_w)
+            fv = torch.zeros((1, 64), device=device)
+            rec_w, _ = core.vocoder(nm, f0, en, fv)
+            rec_np = rec_w[0].cpu().numpy().astype(np.float32)
+        flat, s_h = _spectral_metrics(rec_np)
+        rms = float(np.sqrt(np.mean(rec_np ** 2) + 1e-12))
+        rec_path = out_dir / f"{tag}_gt_vocoder_rec.wav"
+        peak = float(np.max(np.abs(rec_np)) + 1e-8)
+        wavfile.write(rec_path, SAMPLE_RATE, np.clip((rec_np * (0.88 / peak)) * 32767.0, -32768, 32767).astype(np.int16))
+        tr = ""
+        if whisper_model is not None:
+            try:
+                tr = str(whisper_model.transcribe(str(rec_path), fp16=(device.type == "cuda")).get("text", "")).strip()
+            except Exception as exc:
+                tr = f"<asr_err: {exc}>"
+        results["gt_vocoder_rec"] = {
+            "rms": round(rms, 4),
+            "flatness": round(flat, 3),
+            "speech_high_ratio": round(s_h, 1),
+            "whisper_transcript": tr,
+        }
+        print(f"  [eval:{tag}] GT_VOCODER: rms={rms:.4f} flat={flat:.3f} sp/hi={s_h:.1f}x | ASR='{tr}'", flush=True)
+
+    # 2. Full End-to-End Text -> Phoneme -> ALBERT -> Duration -> Mel -> Vocoder TTS check
     test_cases = [
         ("hinglish_upi", "Namaste ji, Rs. 450 ka UPI payment abhi confirm ho gaya hai."),
         ("en_order", "Hello, your order will arrive in fifteen minutes."),
@@ -400,14 +447,14 @@ def run_whisper_intelligibility_eval(
     vdna_obj = personas.get("ananya_care") or next(iter(personas.values()))
     vdna_t = torch.from_numpy(vdna_obj.as_vector()).unsqueeze(0).to(device)
 
-    results: Dict[str, object] = {}
     for name, text in test_cases:
         spans = g2p.convert(text)
         ph_ids = torch.tensor([[pid for sp in spans for pid in sp.phoneme_ids]], dtype=torch.long, device=device)
         with torch.no_grad():
-            out = core(ph_ids, vdna_t, noise_scale=0.10, flow_steps=4)
+            out = core(ph_ids, vdna_t, noise_scale=0.0, flow_steps=1)
             wav = out["waveform"][0].cpu().numpy().astype(np.float32)
         rms = float(np.sqrt(np.mean(wav ** 2) + 1e-12))
+        flat, s_h = _spectral_metrics(wav)
         peak = float(np.max(np.abs(wav)) + 1e-8)
         wav_norm = wav * (0.88 / peak) if peak > 1e-4 else wav
         wav_path = out_dir / f"{tag}_{name}.wav"
@@ -424,10 +471,15 @@ def run_whisper_intelligibility_eval(
             "prompt": text,
             "rms": round(rms, 4),
             "dur_sec": round(wav.size / float(SAMPLE_RATE), 2),
+            "flatness": round(flat, 3),
+            "speech_high_ratio": round(s_h, 1),
             "whisper_transcript": transcript,
             "wav": str(wav_path),
         }
-        print(f"  [eval:{tag}] {name}: rms={rms:.4f} dur={wav.size/SAMPLE_RATE:.2f}s | ASR='{transcript}'", flush=True)
+        print(
+            f"  [eval:{tag}] {name}: dur={wav.size/SAMPLE_RATE:.2f}s rms={rms:.4f} flat={flat:.3f} sp/hi={s_h:.1f}x | ASR='{transcript}'",
+            flush=True,
+        )
     core.train()
     return results
 
@@ -520,36 +572,46 @@ def main() -> None:
     batch_iter = sample_batch_stream()
 
     # =========================================================================
-    # STAGE 1: ALBERT + MAS Aligner + Rectified Flow + Vocos-HiFTNet MPD/MRD GAN
+    # STAGE 1: Decoupled FastSpeech2-Style Direct Mel + MAS Aligner + Vocos-HiFTNet GAN
     # =========================================================================
-    opt_g = torch.optim.AdamW(
-        list(core.parameters()) + list(aligner.parameters()),
-        lr=3e-4,
-        betas=(0.8, 0.99),
-        weight_decay=1e-2,
-    )
+    tts_params = [
+        p for n, p in core.named_parameters() if not n.startswith("vocoder.")
+    ] + list(aligner.parameters())
+    voc_params = list(core.vocoder.parameters())
+
+    opt_tts = torch.optim.AdamW(tts_params, lr=5e-4, betas=(0.9, 0.98), weight_decay=1e-2)
+    opt_voc = torch.optim.AdamW(voc_params, lr=3e-4, betas=(0.8, 0.99), weight_decay=1e-2)
     opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.99))
-    sched_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=max(1, stage1_steps), eta_min=3e-5)
+
+    sched_tts = torch.optim.lr_scheduler.CosineAnnealingLR(opt_tts, T_max=max(1, stage1_steps), eta_min=5e-5)
+    sched_voc = torch.optim.lr_scheduler.CosineAnnealingLR(opt_voc, T_max=max(1, stage1_steps), eta_min=3e-5)
     sched_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=max(1, stage1_steps), eta_min=2e-5)
 
     start_step = 0
     s1_ckpt = CKPT_DIR / "stage1_latest.pt"
     if s1_ckpt.exists():
         ck = torch.load(s1_ckpt, map_location=device)
-        core.load_state_dict(ck["core"])
-        aligner.load_state_dict(ck["aligner"])
-        disc.load_state_dict(ck["disc"])
-        opt_g.load_state_dict(ck["opt_g"])
-        opt_d.load_state_dict(ck["opt_d"])
+        core.load_state_dict(ck["core"], strict=False)
+        aligner.load_state_dict(ck["aligner"], strict=False)
+        disc.load_state_dict(ck["disc"], strict=False)
+        if "opt_tts" in ck:
+            opt_tts.load_state_dict(ck["opt_tts"])
+            opt_voc.load_state_dict(ck["opt_voc"])
+            opt_d.load_state_dict(ck["opt_d"])
         start_step = int(ck["step"])
-        print(f"Resumed Stage 1 from step {start_step}", flush=True)
+        print(f"Resumed Stage 1 from Drive checkpoint step {start_step}", flush=True)
 
     t_s1 = time.perf_counter()
     eval_history: Dict[str, object] = {}
-    # Keep track of clean real speakers during training for extracting the 6 real personas!
     speaker_bank: Dict[int, Tuple[float, np.ndarray]] = {}
+    gt_probe_wav: Optional[torch.Tensor] = None
+    last_tts_loss = 0.0
+    last_voc_loss = 0.0
 
-    print(f"=== Starting Stage 1 ({start_step} -> {stage1_steps}, batch={batch_size}, {actual_hours:.1f}h) ===", flush=True)
+    print(
+        f"=== Starting Stage 1 ({start_step} -> {stage1_steps}, batch={batch_size}, {actual_hours:.1f}h, persist={PERSIST_DIR}) ===",
+        flush=True,
+    )
     for step in range(start_step + 1, stage1_steps + 1):
         batch = next(batch_iter)
         wavs = batch["wavs"].to(device, non_blocking=True)
@@ -558,8 +620,11 @@ def main() -> None:
         ph_lens = batch["ph_lens"].to(device, non_blocking=True)
         spk_hashes = batch["spk_hashes"]
 
+        if gt_probe_wav is None:
+            gt_probe_wav = wavs[0, : int(wav_lens[0].item())].detach().cpu()
+
         with torch.no_grad():
-            norm_mel, target_mag, target_en, target_f0 = feat_ex.wav_to_features(wavs)
+            norm_mel, _, target_en, target_f0 = feat_ex.wav_to_features(wavs)
             bsz, t_frames, _ = norm_mel.shape
             frame_lens = (wav_lens // HOP_LENGTH).clamp(min=4, max=t_frames)
             frame_mask = (torch.arange(t_frames, device=device).unsqueeze(0) < frame_lens.unsqueeze(1)).float()
@@ -576,14 +641,13 @@ def main() -> None:
                     speaker_bank[spk_hashes[b]] = (float(target_f0[b, :fl].median().item()), v.detach().cpu().numpy())
             vdna = torch.stack(vdna_list, dim=0)
 
-        # ---- Discriminator step (after 500 warmup steps) ----
-        d_loss_val = 0.0
+        # ---- Step 1A: Acoustic TTS (ALBERT + MAS + Duration + Prosody + Direct Mel L1) ----
+        opt_tts.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
             enc, _, pred_log_dur = core.encode_phonemes_with_log_dur(phs, vdna)
             align_loss, mas_durs, soft_content = aligner(enc, norm_mel, ph_lens, frame_lens)
 
-            # Use soft alignment for first 600 steps to help MAS lock cleanly, then hard MAS durations
-            if step <= 600:
+            if step <= 500:
                 content = soft_content
             else:
                 hard_aligned = []
@@ -601,54 +665,87 @@ def main() -> None:
                         hard_aligned.append(soft_content[b])
                 content = torch.stack(hard_aligned, dim=0)
 
-            # Rectified Flow Matching: z_t = (1-t)*z0 + t*mel
-            z0 = torch.randn_like(norm_mel) * 0.15
-            t_samp = torch.rand(bsz, device=device)
-            t_view = t_samp.view(bsz, 1, 1)
-            z_t = (1.0 - t_view) * z0 + t_view * norm_mel
-            pred_vel, pred_f0, pred_en = core.meanflow.predict_velocity(
-                z_t, content, vdna, t_samp, torch.ones_like(t_samp)
+            styled, pred_f0, pred_en = core.meanflow.predict_prosody(content, vdna)
+            # Teacher-force GT F0 & energy into mel decoder for first 70%, then mix predicted prosody
+            use_gt_prosody = step <= int(stage1_steps * 0.70) or (step % 2 == 0)
+            mel_pred = core.meanflow.decode_mel(
+                styled,
+                target_f0 if use_gt_prosody else pred_f0,
+                target_en if use_gt_prosody else pred_en,
             )
-            target_vel = norm_mel - z0
 
-            # Vocoder: per-utterance active-speech 1.0s (100-frame) crop with ZERO silence padding!
-            crop_frames = min(100, int(frame_lens.min().item()))
-            crop_frames = max(16, crop_frames)
-            est_mel_all = (z_t + (1.0 - t_view) * pred_vel).detach()
-            use_pred_mel = step > int(stage1_steps * 0.75) and (step % 2 == 0)
+            mask_sum = frame_mask.sum().clamp(min=1.0)
+            mel_l1 = (torch.abs(mel_pred - norm_mel).mean(dim=-1) * frame_mask).sum() / mask_sum
+            mel_l2 = (((mel_pred - norm_mel) ** 2).mean(dim=-1) * frame_mask).sum() / mask_sum
+            # Temporal delta-mel L1 sharpens consonant transitions & formant trajectories
+            if t_frames > 2:
+                d_pred = mel_pred[:, 1:] - mel_pred[:, :-1]
+                d_tgt = norm_mel[:, 1:] - norm_mel[:, :-1]
+                d_mask = frame_mask[:, 1:] * frame_mask[:, :-1]
+                delta_mel = (torch.abs(d_pred - d_tgt).mean(dim=-1) * d_mask).sum() / d_mask.sum().clamp(min=1.0)
+            else:
+                delta_mel = mel_l1.new_tensor(0.0)
 
-            mel_crops, f0_crops, en_crops, wav_crops = [], [], [], []
-            for b in range(bsz):
-                fl = int(frame_lens[b].item())
-                c0 = random.randint(0, max(0, fl - crop_frames))
-                c1 = c0 + crop_frames
-                src_mel = est_mel_all[b] if use_pred_mel else norm_mel[b]
-                m_c = src_mel[c0:c1]
-                f_c = target_f0[b, c0:c1]
-                e_c = target_en[b, c0:c1]
-                if m_c.shape[0] < crop_frames:
-                    pad_f = crop_frames - m_c.shape[0]
-                    m_c = F.pad(m_c, (0, 0, 0, pad_f))
-                    f_c = F.pad(f_c, (0, pad_f), value=150.0)
-                    e_c = F.pad(e_c, (0, pad_f), value=0.05)
-                w0 = c0 * HOP_LENGTH
-                w_len = crop_frames * HOP_LENGTH
-                w_c = wavs[b, w0 : w0 + w_len]
-                if w_c.shape[0] < w_len:
-                    w_c = F.pad(w_c, (0, w_len - w_c.shape[0]))
-                mel_crops.append(m_c)
-                f0_crops.append(f_c)
-                en_crops.append(e_c)
-                wav_crops.append(w_c)
+            f0_loss = ((((pred_f0 - target_f0) / 200.0) ** 2) * frame_mask).sum() / mask_sum
+            en_loss = (((pred_en - target_en) ** 2) * frame_mask).sum() / mask_sum
+            target_log_dur = torch.log1p(mas_durs.float().clamp(min=1.0))
+            dur_loss = (((pred_log_dur - target_log_dur) ** 2) * ph_mask).sum() / ph_mask.sum().clamp(min=1.0)
 
-            voc_in_mel = torch.stack(mel_crops, dim=0)
-            voc_f0 = torch.stack(f0_crops, dim=0)
-            voc_en = torch.stack(en_crops, dim=0)
-            real_wav_crop = torch.stack(wav_crops, dim=0)
+            tts_loss = (
+                4.0 * mel_l1
+                + 1.0 * mel_l2
+                + 2.0 * delta_mel
+                + 1.0 * align_loss
+                + 1.0 * dur_loss
+                + 1.0 * f0_loss
+                + 1.0 * en_loss
+            )
 
-            formant_vec = vdna[:, 128:192]
+        tts_loss.backward()
+        torch.nn.utils.clip_grad_norm_(tts_params, 2.0)
+        opt_tts.step()
+        sched_tts.step()
+        last_tts_loss = float(tts_loss.item())
+
+        # ---- Step 1B: Vocos-HiFTNet Vocoder + MPD/MRD GAN (decoupled optimizer!) ----
+        crop_frames = max(16, min(100, int(frame_lens.min().item())))
+        use_pred_mel = step > int(stage1_steps * 0.70) and (step % 3 == 0)
+        mel_det = mel_pred.detach()
+
+        mel_crops, f0_crops, en_crops, wav_crops = [], [], [], []
+        for b in range(bsz):
+            fl = int(frame_lens[b].item())
+            c0 = random.randint(0, max(0, fl - crop_frames))
+            c1 = c0 + crop_frames
+            src_mel = mel_det[b] if use_pred_mel else norm_mel[b]
+            m_c = src_mel[c0:c1]
+            f_c = target_f0[b, c0:c1]
+            e_c = target_en[b, c0:c1]
+            if m_c.shape[0] < crop_frames:
+                pad_f = crop_frames - m_c.shape[0]
+                m_c = F.pad(m_c, (0, 0, 0, pad_f))
+                f_c = F.pad(f_c, (0, pad_f), value=150.0)
+                e_c = F.pad(e_c, (0, pad_f), value=0.05)
+            w0 = c0 * HOP_LENGTH
+            w_len = crop_frames * HOP_LENGTH
+            w_c = wavs[b, w0 : w0 + w_len]
+            if w_c.shape[0] < w_len:
+                w_c = F.pad(w_c, (0, w_len - w_c.shape[0]))
+            mel_crops.append(m_c)
+            f0_crops.append(f_c)
+            en_crops.append(e_c)
+            wav_crops.append(w_c)
+
+        voc_in_mel = torch.stack(mel_crops, dim=0)
+        voc_f0 = torch.stack(f0_crops, dim=0)
+        voc_en = torch.stack(en_crops, dim=0)
+        real_wav_crop = torch.stack(wav_crops, dim=0)
+        formant_vec = vdna[:, 128:192]
+
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
             pred_wav_crop, _ = core.vocoder(voc_in_mel, voc_f0, voc_en, formant_vec)
 
+        d_loss_val = 0.0
         if step > 500:
             opt_d.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
@@ -660,19 +757,10 @@ def main() -> None:
             sched_d.step()
             d_loss_val = float(d_loss.item())
 
-        # ---- Generator step ----
-        opt_g.zero_grad(set_to_none=True)
+        opt_voc.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-            mask_sum = frame_mask.sum().clamp(min=1.0)
-            vel_loss = (((pred_vel - target_vel) ** 2).mean(dim=-1) * frame_mask).sum() / mask_sum
-            f0_loss = ((((pred_f0 - target_f0) / 200.0) ** 2) * frame_mask).sum() / mask_sum
-            en_loss = (((pred_en - target_en) ** 2) * frame_mask).sum() / mask_sum
-            target_log_dur = torch.log1p(mas_durs.float().clamp(min=1.0))
-            dur_loss = (((pred_log_dur - target_log_dur) ** 2) * ph_mask).sum() / ph_mask.sum().clamp(min=1.0)
-
             mel_rec_loss = feat_ex.mel_l1_loss(pred_wav_crop, real_wav_crop)
             stft_loss = feat_ex.multi_res_stft_loss(pred_wav_crop, real_wav_crop)
-
             g_adv_val = 0.0
             if step > 500:
                 _, f_o_g, r_fm, f_fm = disc(real_wav_crop, pred_wav_crop)
@@ -681,46 +769,40 @@ def main() -> None:
                 g_adv_val = float(g_adv.item())
             else:
                 gan_term = pred_wav_crop.new_tensor(0.0)
+            voc_loss = 45.0 * mel_rec_loss + 2.0 * stft_loss + gan_term
 
-            g_loss = (
-                2.0 * vel_loss
-                + 1.0 * align_loss
-                + 0.5 * dur_loss
-                + 0.5 * f0_loss
-                + 0.5 * en_loss
-                + 45.0 * mel_rec_loss
-                + 2.0 * stft_loss
-                + gan_term
-            )
-
-        g_loss.backward()
-        torch.nn.utils.clip_grad_norm_(list(core.parameters()) + list(aligner.parameters()), 2.0)
-        opt_g.step()
-        sched_g.step()
+        voc_loss.backward()
+        torch.nn.utils.clip_grad_norm_(voc_params, 2.0)
+        opt_voc.step()
+        sched_voc.step()
+        last_voc_loss = float(voc_loss.item())
 
         if step == 1 or step % 250 == 0 or step == stage1_steps:
             elapsed = time.perf_counter() - t_s1
-            sps = step / max(elapsed, 1e-3)
+            sps = (step - start_step) / max(elapsed, 1e-3)
             print(
                 f"[stage1] step={step}/{stage1_steps} ({sps:.1f} it/s) | "
-                f"vel={vel_loss.item():.3f} align={align_loss.item():.3f} dur={dur_loss.item():.3f} "
-                f"melL1={mel_rec_loss.item():.3f} stft={stft_loss.item():.3f} d={d_loss_val:.3f} g_adv={g_adv_val:.3f}",
+                f"melL1={mel_l1.item():.3f} align={align_loss.item():.3f} dur={dur_loss.item():.3f} | "
+                f"vocMel={mel_rec_loss.item():.3f} stft={stft_loss.item():.3f} d={d_loss_val:.3f} g={g_adv_val:.3f}",
                 flush=True,
             )
 
         if step % 2000 == 0 or step == stage1_steps:
+            tmp_ck = s1_ckpt.with_suffix(".pt.tmp")
             torch.save(
                 {
                     "step": step,
                     "core": core.state_dict(),
                     "aligner": aligner.state_dict(),
                     "disc": disc.state_dict(),
-                    "opt_g": opt_g.state_dict(),
+                    "opt_tts": opt_tts.state_dict(),
+                    "opt_voc": opt_voc.state_dict(),
                     "opt_d": opt_d.state_dict(),
                 },
-                s1_ckpt,
+                tmp_ck,
             )
-            # Pick a real speaker from speaker_bank for realistic eval
+            tmp_ck.replace(s1_ckpt)
+
             if speaker_bank:
                 sample_v = next(iter(speaker_bank.values()))[1]
                 eval_personas = {
@@ -734,8 +816,16 @@ def main() -> None:
             else:
                 eval_personas = make_builtin_personas()
             eval_history[f"step_{step}"] = run_whisper_intelligibility_eval(
-                core, eval_personas, device, WORK_DIR / "eval_wavs", f"s1_{step}", whisper_model
+                core,
+                eval_personas,
+                device,
+                WORK_DIR / "eval_wavs",
+                f"s1_{step}",
+                whisper_model,
+                gt_probe_wav=gt_probe_wav,
+                feat_ex=feat_ex,
             )
+            (WORK_DIR / "eval_progress.json").write_text(json.dumps(eval_history, indent=2), encoding="utf-8")
 
     s1_sec = round(time.perf_counter() - t_s1, 1)
     print(f"=== Stage 1 finished in {s1_sec}s ===", flush=True)
@@ -868,7 +958,7 @@ def main() -> None:
     # FINAL EXPORT + WHISPER VERIFICATION + TARBALL
     # =========================================================================
     final_eval = run_whisper_intelligibility_eval(
-        core, real_personas, device, EXPORT_DIR, "final", whisper_model
+        core, real_personas, device, EXPORT_DIR, "final", whisper_model, gt_probe_wav=gt_probe_wav, feat_ex=feat_ex
     )
 
     exported_meta: Dict[str, Dict[str, object]] = {}
@@ -900,7 +990,7 @@ def main() -> None:
         "corpus_hours": actual_hours,
         "corpus_utterances": total_utts,
         "stages": {
-            "stage1": {"step": stage1_steps, "elapsed_sec": s1_sec, "loss": float(g_loss.item())},
+            "stage1": {"step": stage1_steps, "elapsed_sec": s1_sec, "tts_loss": last_tts_loss, "voc_loss": last_voc_loss},
             "stage2": {"step": stage2_steps, "elapsed_sec": round(time.perf_counter() - t_s2, 1), "loss": s2_loss_last},
             "stage3": {"step": stage3_steps, "elapsed_sec": round(time.perf_counter() - t_s3, 1), "loss": s3_loss_last},
         },
