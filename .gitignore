@@ -9,3 +9,5 @@ runtime/build/
 *.hmv
 *.vdna
 *.wav
+artifacts/
+colab_work_dir/
