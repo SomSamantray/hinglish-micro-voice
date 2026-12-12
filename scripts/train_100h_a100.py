@@ -171,18 +171,15 @@ def build_100h_corpus(target_hours: float, hf_token: Optional[str]) -> Tuple[Lis
 
     g2p = MixlingualG2P()
 
-    # Ordered by highest Indian studio/restored quality + commercial license clearance
+    # Verified un-gated studio-quality Indian English & Hindi TTS datasets (~100h balanced mix)
     # Each tuple: (repo, config, split, accent_label, max_hours_share)
-    # Default target: balanced Hindi + Indian English (~50% Indic/Hindi, ~50% English/Indian-English)
     sources = [
-        ("ai4bharat/Rasa", "Hindi", "train", 1, target_hours * 0.25),
-        ("ai4bharat/IndicVoices-R", "Hindi", "train", 1, target_hours * 0.35),
-        ("ai4bharat/IndicVoices-R", "IndianEnglish", "train", 0, target_hours * 0.35),
-        ("SPRINGLab/IndicTTS-Hindi", None, "train", 1, target_hours * 0.20),
-        ("SPRINGLab/IndicTTS-English", None, "train", 0, target_hours * 0.20),
-        ("google/fleurs", "hi_in", "train", 1, 15.0),
-        ("google/fleurs", "en_us", "train", 0, 15.0),
-        ("openslr/librispeech_asr", "clean", "train.100", 0, target_hours * 0.50),
+        ("ViuAI/ViuAI_Hindi_TTS_50h", None, "train", 1, target_hours * 0.35),
+        ("SPRINGLab/IndicTTS-English", None, "train", 0, target_hours * 0.35),
+        ("SPRINGLab/IndicTTS-Hindi", None, "train", 1, target_hours * 0.15),
+        ("SayantanJoker/SYSPIN_Hindi_Female_TTS", None, "train", 1, target_hours * 0.10),
+        ("SayantanJoker/SYSPIN_Hindi_Male_TTS", None, "train", 1, target_hours * 0.10),
+        ("openslr/librispeech_asr", "clean", "train.100", 0, target_hours * 0.35),
     ]
 
     # Allow custom override via HMV_SOURCES_JSON if probed configs differ
@@ -213,7 +210,7 @@ def build_100h_corpus(target_hours: float, hf_token: Optional[str]) -> Tuple[Lis
         share_cap = min(share_hours * 3600.0, target_sec - total_sec)
         src_sec = 0.0
         try:
-            ds = load_dataset(repo, cfg, split=split, streaming=True, token=hf_token, trust_remote_code=True)
+            ds = load_dataset(repo, cfg, split=split, streaming=True, token=hf_token)
         except Exception as exc:
             print(f"[corpus] skip {repo}/{cfg} ({split}): {str(exc).splitlines()[0][:100]}", flush=True)
             continue
@@ -449,6 +446,15 @@ def main() -> None:
     stage3_steps = int(os.environ.get("HMV_STAGE3_STEPS", "2000"))
     batch_size = int(os.environ.get("HMV_BATCH_SIZE", "32" if vram_gb >= 35 else "16"))
     hf_token = os.environ.get("HF_TOKEN") or None
+    if hf_token:
+        try:
+            from huggingface_hub import HfApi
+
+            HfApi(token=hf_token).whoami()
+        except Exception:
+            print("Provided HF_TOKEN is expired/invalid; using unauthenticated public studio Hub datasets.", flush=True)
+            hf_token = None
+            os.environ.pop("HF_TOKEN", None)
 
     chunk_paths, actual_hours, total_utts = build_100h_corpus(target_hours, hf_token)
     if not chunk_paths:
@@ -579,28 +585,43 @@ def main() -> None:
             )
             target_vel = norm_mel - z0
 
-            # Vocoder: crop random 1.2s (120 frames) slice for fast, sharp MPD/MRD GAN training!
-            crop_frames = min(120, t_frames)
-            max_start = max(0, t_frames - crop_frames)
-            c0 = random.randint(0, max_start) if max_start > 0 else 0
-            c1 = c0 + crop_frames
-            gt_mel_crop = norm_mel[:, c0:c1, :]
-            # In final 25% of Stage 1, mix in predicted mel slices so vocoder adapts to flow outputs
-            if step > int(stage1_steps * 0.75) and (step % 2 == 0):
-                est_mel = (z_t + (1.0 - t_view) * pred_vel).detach()
-                voc_in_mel = est_mel[:, c0:c1, :]
-            else:
-                voc_in_mel = gt_mel_crop
+            # Vocoder: per-utterance active-speech 1.0s (100-frame) crop with ZERO silence padding!
+            crop_frames = min(100, int(frame_lens.min().item()))
+            crop_frames = max(16, crop_frames)
+            est_mel_all = (z_t + (1.0 - t_view) * pred_vel).detach()
+            use_pred_mel = step > int(stage1_steps * 0.75) and (step % 2 == 0)
+
+            mel_crops, f0_crops, en_crops, wav_crops = [], [], [], []
+            for b in range(bsz):
+                fl = int(frame_lens[b].item())
+                c0 = random.randint(0, max(0, fl - crop_frames))
+                c1 = c0 + crop_frames
+                src_mel = est_mel_all[b] if use_pred_mel else norm_mel[b]
+                m_c = src_mel[c0:c1]
+                f_c = target_f0[b, c0:c1]
+                e_c = target_en[b, c0:c1]
+                if m_c.shape[0] < crop_frames:
+                    pad_f = crop_frames - m_c.shape[0]
+                    m_c = F.pad(m_c, (0, 0, 0, pad_f))
+                    f_c = F.pad(f_c, (0, pad_f), value=150.0)
+                    e_c = F.pad(e_c, (0, pad_f), value=0.05)
+                w0 = c0 * HOP_LENGTH
+                w_len = crop_frames * HOP_LENGTH
+                w_c = wavs[b, w0 : w0 + w_len]
+                if w_c.shape[0] < w_len:
+                    w_c = F.pad(w_c, (0, w_len - w_c.shape[0]))
+                mel_crops.append(m_c)
+                f0_crops.append(f_c)
+                en_crops.append(e_c)
+                wav_crops.append(w_c)
+
+            voc_in_mel = torch.stack(mel_crops, dim=0)
+            voc_f0 = torch.stack(f0_crops, dim=0)
+            voc_en = torch.stack(en_crops, dim=0)
+            real_wav_crop = torch.stack(wav_crops, dim=0)
 
             formant_vec = vdna[:, 128:192]
-            pred_wav_crop, _ = core.vocoder(
-                voc_in_mel, target_f0[:, c0:c1], target_en[:, c0:c1], formant_vec
-            )
-            w0 = c0 * HOP_LENGTH
-            w1 = w0 + pred_wav_crop.shape[-1]
-            real_wav_crop = wavs[:, w0:w1]
-            if real_wav_crop.shape[-1] < pred_wav_crop.shape[-1]:
-                real_wav_crop = F.pad(real_wav_crop, (0, pred_wav_crop.shape[-1] - real_wav_crop.shape[-1]))
+            pred_wav_crop, _ = core.vocoder(voc_in_mel, voc_f0, voc_en, formant_vec)
 
         if step > 500:
             opt_d.zero_grad(set_to_none=True)

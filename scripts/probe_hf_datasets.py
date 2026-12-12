@@ -1,44 +1,32 @@
-"""Probe HuggingFace commercial-permissive Indian English & Hindi datasets on Colab VM."""
+"""Verify exact splits, columns, and sample rates for the 100h studio Indian TTS mix."""
 
 from __future__ import annotations
 
-import os
-from huggingface_hub import HfApi
-from datasets import get_dataset_config_names, load_dataset
+from datasets import get_dataset_split_names, load_dataset
 
-CANDIDATES = [
-    ("ai4bharat/Rasa", None),
-    ("ai4bharat/IndicVoices-R", None),
-    ("ai4bharat/IndicVoices", None),
+TARGETS = [
     ("SPRINGLab/IndicTTS-Hindi", None),
     ("SPRINGLab/IndicTTS-English", None),
-    ("SPRINGLab/IndicTTS_Hindi", None),
-    ("SPRINGLab/IndicTTS_English", None),
-    ("google/fleurs", "hi_in"),
-    ("google/fleurs", "en_us"),
+    ("ViuAI/ViuAI_Hindi_TTS_50h", None),
+    ("SayantanJoker/SYSPIN_Hindi_Female_TTS", None),
+    ("SayantanJoker/SYSPIN_Hindi_Male_TTS", None),
     ("openslr/librispeech_asr", "clean"),
-    ("ylacombe/expresso", None),
-    ("parler-tts/mls_eng_10k", None),
 ]
 
 
 def main() -> None:
-    token = os.environ.get("HF_TOKEN")
-    api = HfApi(token=token)
-    who = api.whoami()
-    print(f"HF authenticated as: {who.get('name') or who.get('email')}", flush=True)
-
-    for repo, cfg in CANDIDATES:
+    for repo, cfg in TARGETS:
         try:
-            cfgs = [cfg] if cfg else get_dataset_config_names(repo, token=token)
-            use_cfg = cfgs[0] if cfgs else None
-            ds = load_dataset(repo, use_cfg, split="train", streaming=True, token=token, trust_remote_code=True)
+            splits = get_dataset_split_names(repo, cfg)
+            sp = "train.100" if "train.100" in splits else ("train" if "train" in splits else splits[0])
+            ds = load_dataset(repo, cfg, split=sp, streaming=True)
             row = next(iter(ds))
-            keys = list(row.keys())
-            print(f"OK  | {repo:30s} | configs={cfgs[:6]} | keys={keys[:8]}", flush=True)
+            aud = row.get("audio")
+            sr = aud["sampling_rate"] if isinstance(aud, dict) else type(aud).__name__
+            txt_keys = {k: str(v)[:50] for k, v in row.items() if k != "audio"}
+            print(f"OK | {repo:38s} | split={sp:10s} | sr={sr} | fields={txt_keys}", flush=True)
         except Exception as exc:
-            msg = str(exc).splitlines()[0][:110]
-            print(f"NO  | {repo:30s} | {msg}", flush=True)
+            print(f"NO | {repo:38s} | {str(exc).splitlines()[0][:110]}", flush=True)
 
 
 if __name__ == "__main__":
