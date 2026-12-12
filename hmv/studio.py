@@ -455,6 +455,10 @@ class StudioEngineState:
             t0 = time.perf_counter()
             feats = extract_acoustic_features(src)
             mel = torch.from_numpy(feats["log_mel"]).unsqueeze(0)
+            if mel.shape[1] != self.v2v_neural.n_mels:
+                mel = torch.nn.functional.interpolate(
+                    mel.transpose(1, 2), size=self.v2v_neural.n_mels, mode="linear", align_corners=False
+                ).transpose(1, 2)
             vdna_t = torch.from_numpy(vdna.as_vector()).unsqueeze(0)
             with torch.no_grad():
                 v2v_out = self.v2v_neural(mel)

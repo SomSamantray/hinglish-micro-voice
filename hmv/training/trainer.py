@@ -126,7 +126,11 @@ class ResumableColabTrainer:
         self.core.train()
         opt = torch.optim.AdamW(self.core.parameters(), lr=self.config.lr, weight_decay=1e-2)
         start_step = self.load_checkpoint(1, self.core, opt)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=self.config.lr * 0.1)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt,
+            T_max=max(1, (steps + max(1, self.config.grad_accum_steps) - 1) // max(1, self.config.grad_accum_steps)),
+            eta_min=self.config.lr * 0.1,
+        )
         shard_ids = self.shards.list_shards()
         if not shard_ids:
             raise RuntimeError("No pre-extracted feature shards found for Stage 1 training")
@@ -224,8 +228,8 @@ class ResumableColabTrainer:
             if idx % max(1, self.config.grad_accum_steps) == 0 or idx == steps:
                 torch.nn.utils.clip_grad_norm_(self.core.parameters(), 1.0)
                 opt.step()
+                scheduler.step()
                 opt.zero_grad(set_to_none=True)
-            scheduler.step()
             last_loss = float(loss.item() * max(1, self.config.grad_accum_steps))
             if log_every > 0 and (idx == 1 or idx % log_every == 0 or idx == steps):
                 print(f"[stage1] step={step} ({idx}/{steps}) loss={last_loss:.4f}", flush=True)
@@ -248,6 +252,10 @@ class ResumableColabTrainer:
         for idx, step in enumerate(range(start_step + 1, start_step + steps + 1), start=1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             mel = torch.from_numpy(shard["ref_mel"]).float().to(self.device)
+            if mel.shape[1] != self.cloner.n_mels:
+                mel = F.interpolate(
+                    mel.transpose(1, 2), size=self.cloner.n_mels, mode="linear", align_corners=False
+                ).transpose(1, 2)
             teacher_vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
             accent_labels = torch.from_numpy(shard["accent_labels"]).long().to(self.device)
 
@@ -282,6 +290,10 @@ class ResumableColabTrainer:
         for idx, step in enumerate(range(start_step + 1, start_step + steps + 1), start=1):
             shard = self.shards.load_shard(shard_ids[(step - 1) % len(shard_ids)])
             clean_mel = torch.from_numpy(shard["ref_mel"]).float().to(self.device)
+            if clean_mel.shape[1] != self.v2v.n_mels:
+                clean_mel = F.interpolate(
+                    clean_mel.transpose(1, 2), size=self.v2v.n_mels, mode="linear", align_corners=False
+                ).transpose(1, 2)
             noisy_mel = clean_mel + torch.randn_like(clean_mel) * 0.25
             phonemes = torch.from_numpy(shard["phoneme_ids"]).long().to(self.device)
             vdna = torch.from_numpy(shard["teacher_vdna"]).float().to(self.device)
