@@ -123,19 +123,22 @@ class MonotonicAligner(nn.Module):
         keys = self.key_proj(text_enc.transpose(1, 2).float()).transpose(1, 2)      # (B, L, P)
         queries = self.query_proj(mel_target.transpose(1, 2).float()).transpose(1, 2)  # (B, T, P)
 
-        # Pairwise negative squared L2 distance: (B, T, L)
-        dist = torch.cdist(queries, keys, p=2.0) ** 2
-        raw_logits = -0.1 * self.temperature * dist
+        # Layer-normalized cosine/L2 similarity with sharp temperature so MAS locks cleanly!
+        keys = F.layer_norm(keys, (keys.shape[-1],))
+        queries = F.layer_norm(queries, (queries.shape[-1],))
+        dist = torch.cdist(queries, keys, p=2.0) ** 2 / float(keys.shape[-1])
+        raw_logits = -2.5 * dist
 
         # Mask padded phoneme columns and add diagonal Beta-Binomial prior per utterance
         attn_logprob = torch.full((bsz, t_max, l_max), -1e4, device=device, dtype=torch.float32)
         durations = torch.zeros((bsz, l_max), device=device, dtype=torch.long)
 
         ctc_losses = []
+        bin_losses = []
         for b in range(bsz):
             l_b = max(1, min(l_max, int(text_lens[b].item())))
             t_b = max(1, min(t_max, int(mel_lens[b].item())))
-            prior = torch.from_numpy(_beta_binomial_prior(l_b, t_b)).to(device)
+            prior = torch.from_numpy(_beta_binomial_prior(l_b, t_b, scaling=0.6)).to(device)
             logits_b = raw_logits[b, :t_b, :l_b] + prior
             lp_b = F.log_softmax(logits_b, dim=-1)  # (t_b, l_b)
             attn_logprob[b, :t_b, :l_b] = lp_b
@@ -156,12 +159,18 @@ class MonotonicAligner(nn.Module):
                 )
                 ctc_losses.append(loss_b)
 
-            # Hard monotonic Viterbi path for exact integer durations
+            # Hard monotonic Viterbi path + Binarization loss sharpening soft attn onto Viterbi path
             with torch.no_grad():
                 durs_np = viterbi_monotonic_path(lp_b.detach().cpu().numpy())
-                durations[b, :l_b] = torch.from_numpy(durs_np).to(device)
+                durs_t = torch.from_numpy(durs_np).to(device)
+                durations[b, :l_b] = durs_t
+                hard_idx = torch.repeat_interleave(torch.arange(l_b, device=device), durs_t)[:t_b]
+            if hard_idx.numel() == t_b:
+                bin_losses.append(-lp_b[torch.arange(t_b, device=device), hard_idx].mean())
 
-        align_loss = torch.stack(ctc_losses).mean() if ctc_losses else text_enc.new_tensor(0.0)
+        ctc_loss = torch.stack(ctc_losses).mean() if ctc_losses else text_enc.new_tensor(0.0)
+        bin_loss = torch.stack(bin_losses).mean() if bin_losses else text_enc.new_tensor(0.0)
+        align_loss = ctc_loss + 0.5 * bin_loss
         soft_weights = torch.softmax(attn_logprob, dim=-1)  # (B, T, L)
         soft_aligned = torch.bmm(soft_weights.to(text_enc.dtype), text_enc)
         return align_loss, durations, soft_aligned

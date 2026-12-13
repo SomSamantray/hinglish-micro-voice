@@ -21,9 +21,9 @@ else:
 env = os.environ.copy()
 env["PYTHONUNBUFFERED"] = "1"
 env.setdefault("HMV_TARGET_HOURS", "100.0")
-env.setdefault("HMV_STAGE1_STEPS", "15000")
-env.setdefault("HMV_STAGE2_STEPS", "2000")
-env.setdefault("HMV_STAGE3_STEPS", "2000")
+env.setdefault("HMV_STAGE1_STEPS", "10000")
+env.setdefault("HMV_STAGE2_STEPS", "1500")
+env.setdefault("HMV_STAGE3_STEPS", "1500")
 
 with open(LOG_FILE, "ab") as fh:
     proc = subprocess.Popen(

@@ -127,14 +127,14 @@ class GPUAudioFeatureExtractor(nn.Module):
 
 
 def trim_and_normalize(wav: np.ndarray, sr: int) -> np.ndarray:
-    from scipy import signal
-
     x = np.asarray(wav, dtype=np.float32).reshape(-1)
     if x.size == 0 or not np.isfinite(x).all():
         return np.zeros(0, dtype=np.float32)
     if sr != SAMPLE_RATE and sr > 0:
-        g = math.gcd(int(sr), SAMPLE_RATE)
-        x = signal.resample_poly(x, SAMPLE_RATE // g, int(sr) // g).astype(np.float32)
+        # Fast vectorized PyTorch linear/torchaudio resampling (~15x faster than scipy polyphase on 44.1k->24k)
+        t_in = torch.from_numpy(x).view(1, 1, -1)
+        new_len = max(1, int(round(x.size * (float(SAMPLE_RATE) / float(sr)))))
+        x = F.interpolate(t_in, size=new_len, mode="linear", align_corners=False).view(-1).numpy()
     # Trim leading/trailing silence (20 ms frames)
     frame = 480
     n_f = x.size // frame
@@ -666,8 +666,8 @@ def main() -> None:
                 content = torch.stack(hard_aligned, dim=0)
 
             styled, pred_f0, pred_en = core.meanflow.predict_prosody(content, vdna)
-            # Teacher-force GT F0 & energy into mel decoder for first 70%, then mix predicted prosody
-            use_gt_prosody = step <= int(stage1_steps * 0.70) or (step % 2 == 0)
+            # Scheduled sampling on prosody from step 400 so inference matches training cleanly
+            use_gt_prosody = step <= 400 or (step % 2 == 0)
             mel_pred = core.meanflow.decode_mel(
                 styled,
                 target_f0 if use_gt_prosody else pred_f0,
@@ -692,13 +692,13 @@ def main() -> None:
             dur_loss = (((pred_log_dur - target_log_dur) ** 2) * ph_mask).sum() / ph_mask.sum().clamp(min=1.0)
 
             tts_loss = (
-                4.0 * mel_l1
+                6.0 * mel_l1
                 + 1.0 * mel_l2
-                + 2.0 * delta_mel
-                + 1.0 * align_loss
+                + 3.0 * delta_mel
+                + 2.0 * align_loss
                 + 1.0 * dur_loss
                 + 1.0 * f0_loss
-                + 1.0 * en_loss
+                + 1.5 * en_loss
             )
 
         tts_loss.backward()
@@ -709,8 +709,11 @@ def main() -> None:
 
         # ---- Step 1B: Vocos-HiFTNet Vocoder + MPD/MRD GAN (decoupled optimizer!) ----
         crop_frames = max(16, min(100, int(frame_lens.min().item())))
-        use_pred_mel = step > int(stage1_steps * 0.70) and (step % 3 == 0)
+        # Mix 50% predicted mels starting at step 1,200 so vocoder renders predicted mels at full human volume!
+        use_pred_mel = step > 1200 and (step % 2 == 0)
         mel_det = mel_pred.detach()
+        pf0_det = pred_f0.detach()
+        pen_det = pred_en.detach()
 
         mel_crops, f0_crops, en_crops, wav_crops = [], [], [], []
         for b in range(bsz):
@@ -718,9 +721,11 @@ def main() -> None:
             c0 = random.randint(0, max(0, fl - crop_frames))
             c1 = c0 + crop_frames
             src_mel = mel_det[b] if use_pred_mel else norm_mel[b]
+            src_f0 = pf0_det[b] if use_pred_mel else target_f0[b]
+            src_en = pen_det[b] if use_pred_mel else target_en[b]
             m_c = src_mel[c0:c1]
-            f_c = target_f0[b, c0:c1]
-            e_c = target_en[b, c0:c1]
+            f_c = src_f0[c0:c1]
+            e_c = src_en[c0:c1]
             if m_c.shape[0] < crop_frames:
                 pad_f = crop_frames - m_c.shape[0]
                 m_c = F.pad(m_c, (0, 0, 0, pad_f))
